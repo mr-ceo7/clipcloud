@@ -1,0 +1,11 @@
+# Used by the bundled Caddy (COMPOSE_PROFILES=https). Gets a Let's Encrypt
+# certificate for CLIPCLOUD_DOMAIN automatically; ports 80 and 443 must be free.
+# No access log: request paths stay off disk.
+{$CLIPCLOUD_DOMAIN} {
+	encode zstd gzip
+	header -Server
+	request_body {
+		max_size 20MB
+	}
+	reverse_proxy clipcloud:8787
+}

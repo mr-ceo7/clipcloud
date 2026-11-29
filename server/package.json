@@ -1,0 +1,21 @@
+{
+  "name": "clipcloud-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "tweetnacl": "^1.0.3"
+  }
+}

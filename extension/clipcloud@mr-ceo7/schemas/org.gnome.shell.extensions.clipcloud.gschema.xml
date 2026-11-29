@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.clipcloud" path="/org/gnome/shell/extensions/clipcloud/">
+    <key name="auto-apply" type="b">
+      <default>true</default>
+      <summary>Apply incoming copies</summary>
+      <description>When another device copies something, put it on this machine's clipboard right away. When off, it only appears in the history.</description>
+    </key>
+    <key name="private-mode" type="b">
+      <default>false</default>
+      <summary>Private mode</summary>
+      <description>Do not record or sync anything copied on this machine.</description>
+    </key>
+    <key name="history-size" type="i">
+      <range min="10" max="500"/>
+      <default>50</default>
+      <summary>Items shown in the menu</summary>
+    </key>
+    <key name="toggle-menu" type="as">
+      <default><![CDATA[['<Super>v']]]></default>
+      <summary>Shortcut that opens the history menu</summary>
+    </key>
+  </schema>
+</schemalist>

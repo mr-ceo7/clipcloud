@@ -1,0 +1,1 @@
+{ "uuid": "unsafe-mode@clipcloud.test", "name": "Test helper: unsafe mode", "description": "Only for scripts/dev/nested-shell.sh. Enables org.gnome.Shell.Eval in the throwaway test shell.", "shell-version": ["48"] }

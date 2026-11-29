@@ -1,0 +1,39 @@
+# ClipCloud server. Configure in .env (see .env.example).
+#   With the bundled Caddy (automatic HTTPS):  COMPOSE_PROFILES=https
+#   Behind your own reverse proxy:             leave COMPOSE_PROFILES empty and proxy to 127.0.0.1:8787
+name: clipcloud
+
+services:
+  clipcloud:
+    build: ../server
+    image: clipcloud:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      TRUST_PROXY: "1"
+    volumes:
+      - clipcloud-data:/data
+    ports:
+      - "${CLIPCLOUD_BIND:-127.0.0.1:8787}:8787"
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on: [clipcloud]
+    environment:
+      CLIPCLOUD_DOMAIN: ${CLIPCLOUD_DOMAIN:?set CLIPCLOUD_DOMAIN in .env}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  clipcloud-data:
+  caddy-data:
+  caddy-config:
