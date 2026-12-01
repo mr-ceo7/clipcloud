@@ -29,7 +29,7 @@ function startServer(dataDir, port = 0) {
     })));
 }
 
-test('gjs sync engine: live sync, images, pins, deletes, offline queue, encrypted cache', { timeout: 90_000 }, async () => {
+test('gjs sync engine: live sync, images, pins, deletes, offline queue, encrypted cache', { timeout: 150_000 }, async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'clipcloud-'));
     let srv = await startServer(join(tmp, 'data'));
     const port = srv.port;

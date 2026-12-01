@@ -94,6 +94,40 @@ try {
     await sleep(300);
     check(A.store._queue.length === 0 && !B.store.list().some((i) => i.image?.width === 9), 'deleted image stays away');
 
+    // a copy that arrives while the list is downloading must not be overwritten by it
+    const list = B.store.api.listItems.bind(B.store.api);
+    let late = true;
+    B.store.api.listItems = async (n) => {
+        const answer = await list(n);
+        if (late) {
+            late = false;
+            const before = B.incoming.length;
+            A.store.addText('arrived during the download');
+            await waitFor('event', () => B.incoming.length > before);
+        }
+        return answer;
+    };
+    await B.store._refresh();
+    check(B.store.list().some((i) => i.text === 'arrived during the download'), 'a copy that arrived during a download stays');
+    // the same for a copy made here
+    late = false;
+    B.store.api.listItems = async (n) => {
+        const answer = await list(n);
+        if (!late) {
+            late = true;
+            const mine = B.store.addText('made during the download');
+            await waitFor('sent', () => !B.store.items.has(mine.id));
+        }
+        return answer;
+    };
+    await B.store._refresh();
+    check(B.store.list().some((i) => i.text === 'made during the download'), 'a copy made during a download stays');
+    B.store.api.listItems = list;
+    await waitFor('A has it too', () => A.store.list().some((i) => i.text === 'made during the download'));
+    for (const t of ['arrived during the download', 'made during the download'])
+        A.store.remove(A.store.list().find((i) => i.text === t).id);
+    await waitFor('removed', () => !B.store.list().some((i) => i.text?.endsWith('during the download')));
+
     // duplicate copy bumps instead of adding; pin and delete propagate
     await sleep(20);
     const before = A.store.items.size;
@@ -116,7 +150,8 @@ try {
     const queuedText = new TextDecoder().decode(queued);
     check(queuedText.includes('"create"') && !queuedText.includes('copied while offline'), 'queue persisted, ciphertext only');
     say('QUEUED');
-    await waitFor('B gets offline copy', () => B.incoming.some((i) => i.text === 'copied while offline'), 30000);
+    // B gets it as an event, or in its refresh if it reconnects after A has uploaded.
+    await waitFor('B gets offline copy', () => B.store.list().some((i) => i.text === 'copied while offline'), 60000);
     await waitFor('A confirms', () => A.store.list()[0].pending === false);
 
     // cache on disk holds no plaintext

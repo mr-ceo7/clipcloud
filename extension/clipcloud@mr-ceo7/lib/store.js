@@ -53,6 +53,8 @@ export class ClipStore {
         this._timers = new Set();
         this._stopped = false;
         this._flushing = false;
+        this._changes = 0;            // counts everything that a download in progress may have missed
+        this._refetch = false;
     }
 
     // ---- lifecycle ----------------------------------------------------------
@@ -171,7 +173,15 @@ export class ClipStore {
     }
 
     async _refresh() {
-        const [{ items }, { devices }] = await Promise.all([this.api.listItems(this.fetchLimit), this.api.devices()]);
+        // A copy that arrives while the list is downloading is not in that list: ask again.
+        let items, devices, seen;
+        for (let i = 0; i < 5; i++) {
+            seen = this._changes;
+            [{ items }, { devices }] = await Promise.all([this.api.listItems(this.fetchLimit), this.api.devices()]);
+            if (this._stopped) return;
+            if (this._changes === seen) break;
+        }
+        this._refetch = this._changes !== seen || this._queue.length > 0; // see _flush
         this.devices = new Map(devices.map((d) => [d.id, d.name]));
         const pendingLocal = [...this.items.values()].filter((i) => i.pending);
         const old = this.items;
@@ -188,6 +198,7 @@ export class ClipStore {
     }
 
     _onEvent(e) {
+        if (e.type !== 'devices') this._changes++;
         switch (e.type) {
         case 'item': {
             const item = this._insertRecord(e.item);
@@ -232,6 +243,7 @@ export class ClipStore {
     // ---- local -> server ----------------------------------------------------
 
     _enqueue(op) {
+        this._changes++;
         this._queue.push(op);
         this._saveQueue();
         this._flush();
@@ -269,11 +281,17 @@ export class ClipStore {
                         this._onChange();
                     }
                 }
+                this._changes++;
                 this._queue.shift();
                 this._saveQueue();
             }
         } finally {
             this._flushing = false;
+        }
+        // The last download may predate what was just sent.
+        if (this._refetch && !this._queue.length && this._conn && this.status === 'live') {
+            this._refetch = false;
+            this._refresh().catch(() => {}); // a lost connection refreshes when it is back
         }
     }
 

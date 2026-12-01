@@ -20,6 +20,7 @@ const state = {
     loadingMore: false,
     exhausted: false,
     clientId: crypto.randomUUID(),
+    changes: 0, // counts everything that a download in progress may have missed
     unreadable: new Set(), // items sealed with a different sync key
 };
 
@@ -119,6 +120,7 @@ async function api(method, path, body, { raw = false } = {}) {
         try { msg = (await res.json()).error ?? msg; } catch { /* not json */ }
         throw Object.assign(new Error(msg), { status: res.status });
     }
+    if (method !== 'GET') state.changes++;
     if (raw) return new Uint8Array(await res.arrayBuffer());
     return res.status === 204 ? null : res.json();
 }
@@ -169,7 +171,14 @@ function deviceName(id) {
 }
 
 async function refresh() {
-    const [{ items }, { devices }] = await Promise.all([api('GET', `/api/items?limit=${PAGE}`), api('GET', '/api/devices')]);
+    // A copy that arrives while the list is downloading is not in that list: ask again.
+    let items, devices;
+    for (let i = 0; i < 5; i++) {
+        const seen = state.changes;
+        [{ items }, { devices }] = await Promise.all([api('GET', `/api/items?limit=${PAGE}`), api('GET', '/api/devices')]);
+        if (!state.creds) return;
+        if (state.changes === seen) break;
+    }
     state.devices = new Map(devices.map((d) => [d.id, d.name]));
     const keep = new Set(items.map((r) => r.id));
     for (const id of [...state.items.keys()]) if (!keep.has(id)) removeLocal(id);
@@ -310,6 +319,7 @@ function connect() {
 }
 
 function onEvent(e) {
+    if (e.type !== 'devices') state.changes++;
     switch (e.type) {
     case 'item': {
         const item = insert(e.item);

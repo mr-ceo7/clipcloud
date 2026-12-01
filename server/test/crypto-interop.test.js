@@ -38,7 +38,7 @@ test('GJS and browser crypto interoperate both ways', () => {
     const text = 'copied on the phone: naïve café — 🙂 \n second line';
     const enc = c.sealJson(key, { text });
 
-    const out = execFileSync('gjs', ['-m', join(here, 'gjs-crypto-helper.js'), extDir, code, enc], { encoding: 'utf8' });
+    const out = execFileSync('gjs', ['-m', join(here, 'gjs-crypto-helper.js'), extDir, code, enc], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C.UTF-8' } });
     const r = JSON.parse(out.trim().split('\n').pop());
 
     assert.equal(r.serverUrl, 'https://clip.example');
