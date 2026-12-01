@@ -16,7 +16,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import { ClipStore } from './lib/store.js';
+import { ClipStore, MAX_IMAGE_BYTES } from './lib/store.js';
 import { configDir, credentialsPath, loadCredentials, promotePending } from './lib/credentials.js';
 
 const CLIPBOARD = St.ClipboardType.CLIPBOARD;
@@ -55,23 +55,30 @@ function isTerminal(win) {
     return categories.split(';').includes('TerminalEmulator') || TERMINAL_RE.test(win.get_wm_class() ?? '');
 }
 
-/** Decode an image at thumbnail size. Returns { width, height, thumb } or null. */
-function makeThumbnail(bytes) {
+/** Image size from its header, without decoding it. */
+function imageSize(bytes) {
+    let size = null;
+    const loader = new GdkPixbuf.PixbufLoader();
+    loader.connect('size-prepared', (_l, width, height) => { size = { width, height }; });
     try {
-        const loader = new GdkPixbuf.PixbufLoader();
-        let width = 0, height = 0;
-        loader.connect('size-prepared', (l, w, h) => {
-            width = w;
-            height = h;
-            const scale = Math.min(1, THUMB_PX / Math.max(w, h));
-            l.set_size(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
-        });
-        loader.write_bytes(new GLib.Bytes(bytes));
-        loader.close();
-        const pixbuf = loader.get_pixbuf();
-        if (!pixbuf) return null;
+        for (let off = 0; off < bytes.length && !size; off += 4096) loader.write(bytes.subarray(off, off + 4096));
+    } finally {
+        try { loader.close(); } catch { /* stopped early on purpose */ }
+    }
+    return size;
+}
+
+/** Decode an image at thumbnail size, in a thread. Resolves to { width, height, thumb } or null. */
+async function makeThumbnail(gbytes) {
+    try {
+        const size = imageSize(gbytes.toArray());
+        if (!size) return null;
+        const stream = Gio.MemoryInputStream.new_from_bytes(gbytes);
+        const scale = Math.min(1, THUMB_PX / Math.max(size.width, size.height));
+        const pixbuf = await GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream,
+            Math.max(1, Math.round(size.width * scale)), Math.max(1, Math.round(size.height * scale)), false, null);
         const [ok, thumb] = pixbuf.save_to_bufferv('png', [], []);
-        return ok ? { width, height, thumb } : null;
+        return ok ? { ...size, thumb } : null;
     } catch (e) {
         console.warn(`ClipCloud: cannot read copied image: ${e.message}`);
         return null;
@@ -313,6 +320,8 @@ class Indicator extends PanelMenu.Button {
     }
 });
 
+Gio._promisify(GdkPixbuf.Pixbuf, 'new_from_stream_at_scale_async', 'new_from_stream_finish');
+
 export default class ClipCloudExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
@@ -430,7 +439,8 @@ export default class ClipCloudExtension extends Extension {
                 this.store.addText(text);
             });
         } else if (imageMime) {
-            clipboard.get_content(CLIPBOARD, imageMime, (_c, gbytes) => {
+            const store = this.store;
+            clipboard.get_content(CLIPBOARD, imageMime, async (_c, gbytes) => {
                 if (!gbytes || gbytes.get_size() === 0 || !this.store) return;
                 const bytes = gbytes.toArray();
                 const sha = GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes);
@@ -438,9 +448,10 @@ export default class ClipCloudExtension extends Extension {
                     this._lastApplied = null;
                     return;
                 }
-                const t = makeThumbnail(bytes);
-                if (!t) return;
-                this.store.addImage({ bytes, mime: imageMime, width: t.width, height: t.height, thumb: t.thumb });
+                if (bytes.length > MAX_IMAGE_BYTES) return;
+                const t = await makeThumbnail(gbytes);
+                if (!t || this.store !== store) return;
+                store.addImage({ bytes, mime: imageMime, width: t.width, height: t.height, thumb: t.thumb }).catch((e) => console.warn(`ClipCloud: cannot add image: ${e.message}`));
             });
         }
     }

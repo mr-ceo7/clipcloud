@@ -9,11 +9,12 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { Api, ApiError } from './api.js';
 import { fromBase64, open, openJson, seal, sealJson, toBase64 } from './crypto.js';
+import { openBytes, sealBase64 } from './heavy.js';
 import { cacheDir, readCache, writeCache } from './credentials.js';
 
 const BACKOFF = [1, 2, 5, 10, 30, 60];
 const MAX_TEXT_BYTES = 1_048_576;
-const MAX_IMAGE_BYTES = 10_485_760;
+export const MAX_IMAGE_BYTES = 10_485_760;
 const encoder = new TextEncoder();
 
 const sha256 = (bytes) => GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes);
@@ -304,13 +305,12 @@ export class ClipStore {
         }
     }
 
-    _addLocal(kind, fields, payload) {
+    _showLocal(kind, fields) {
         const tmpId = `local-${randomId()}`;
         const item = { id: tmpId, deviceId: this.deviceId, kind, pinned: false, createdAt: Date.now(),
             pending: true, raw: null, text: null, image: null, ...fields };
         this.items.set(tmpId, item);
         this._onChange();
-        this._enqueue({ op: 'create', tmpId, payload });
         return item;
     }
 
@@ -323,14 +323,16 @@ export class ClipStore {
         }
         const existing = this.list().find((i) => i.kind === 'text' && i.text === text);
         if (existing) return this.bump(existing.id);
-        return this._addLocal('text', { text }, { kind: 'text', enc: sealJson(this.creds.key, { text }) });
+        const item = this._showLocal('text', { text });
+        this._enqueue({ op: 'create', tmpId: item.id, payload: { kind: 'text', enc: sealJson(this.creds.key, { text }) } });
+        return item;
     }
 
     /**
-     * Record a copied image.
+     * Record a copied image. It shows up at once and is queued when it has been sealed.
      * @param {object} o { bytes: Uint8Array, mime, width, height, thumb: Uint8Array (small PNG) }
      */
-    addImage({ bytes, mime, width, height, thumb }) {
+    async addImage({ bytes, mime, width, height, thumb }) {
         if (bytes.length > MAX_IMAGE_BYTES) {
             console.warn('ClipCloud: image larger than 10 MiB, not synced');
             return null;
@@ -339,12 +341,11 @@ export class ClipStore {
         const existing = this.list().find((i) => i.kind === 'image' && i.image.sha === sha);
         if (existing) return this.bump(existing.id);
         const meta = { mime, w: width, h: height, sha, thumb: thumb ? toBase64(thumb) : null };
-        const item = this._addLocal('image', { image: { mime, width, height, sha, thumb } }, {
-            kind: 'image',
-            enc: sealJson(this.creds.key, meta),
-            blob: toBase64(seal(this.creds.key, bytes)),
-        });
+        const item = this._showLocal('image', { image: { mime, width, height, sha, thumb } });
         this._rememberImage(item.id, bytes);
+        const blob = await sealBase64(this.creds.key, bytes);
+        if (this._stopped || !this.items.has(item.id)) return null; // deleted or disconnected meanwhile
+        this._enqueue({ op: 'create', tmpId: item.id, payload: { kind: 'image', enc: sealJson(this.creds.key, meta), blob } });
         return item;
     }
 
@@ -402,7 +403,7 @@ export class ClipStore {
         const cached = this._imageCache.get(id);
         if (cached) return cached;
         const sealed = await this.api.itemBlob(this._resolveId(id));
-        const bytes = open(this.creds.key, sealed);
+        const bytes = await openBytes(this.creds.key, sealed);
         this._rememberImage(id, bytes);
         return bytes;
     }

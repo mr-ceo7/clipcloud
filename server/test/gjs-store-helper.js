@@ -20,6 +20,10 @@ async function waitFor(what, cond, ms = 15000) {
         await sleep(50);
     }
 }
+async function waitForValue(what, fn) {
+    await waitFor(what, () => Boolean(fn()));
+    return fn();
+}
 function check(cond, msg) { if (!cond) throw new Error(`check failed: ${msg}`); }
 
 const key = generateKey();
@@ -64,6 +68,31 @@ try {
     A.store._imageCache.clear();
     const got = await A.store.imageBytes(img.id);
     check(got.length === bytes.length && got.every((v, i) => v === bytes[i]), 'image bytes round-trip');
+
+    // large image: sealed and opened in the worker process, never shown in its arguments
+    const big = new Uint8Array(3_000_000).map((_, i) => (i * 31 + (i >> 8)) & 255);
+    const adding = A.store.addImage({ bytes: big, mime: 'image/png', width: 9, height: 9, thumb });
+    check(A.store.list()[0].pending && A.store._queue.length === 0, 'large image shown before it is sealed');
+    const bigId = (await waitForValue('B gets the large image', () => B.incoming.find((i) => i.image?.width === 9))).id;
+    await adding;
+    const bigGot = await B.store.imageBytes(bigId);
+    check(bigGot.length === big.length && bigGot.every((v, i) => v === big[i]), 'large image round-trip');
+    const { openBytes, run } = await import(`file://${extDir}/lib/heavy.js`);
+    const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+    const sealedByWorker = crypto.fromBase64(new TextDecoder().decode(await run('S', key, big)));
+    check(same(crypto.open(key, sealedByWorker), big), 'worker seals');
+    check(same(await run('O', key, crypto.seal(key, big)), big), 'worker opens');
+    let wrong = null;
+    await openBytes(generateKey(), crypto.seal(key, big)).catch((e) => { wrong = e.message; });
+    check(/decryption failed/.test(wrong), 'wrong key reported for large data');
+    A.store.remove(bigId);
+    await waitFor('large image gone', () => !B.store.items.has(bigId));
+    // deleted while it was still being sealed: must not come back
+    const doomed = A.store.addImage({ bytes: big, mime: 'image/png', width: 9, height: 9, thumb });
+    A.store.remove(A.store.list()[0].id);
+    check(await doomed === null, 'image deleted while sealing is not uploaded');
+    await sleep(300);
+    check(A.store._queue.length === 0 && !B.store.list().some((i) => i.image?.width === 9), 'deleted image stays away');
 
     // duplicate copy bumps instead of adding; pin and delete propagate
     await sleep(20);
