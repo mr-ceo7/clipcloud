@@ -1,4 +1,4 @@
-// ClipCloud — GNOME Shell 48 extension.
+// ClipCloud — GNOME Shell extension (48 and 49).
 // Watches the clipboard, keeps a searchable history in the top bar and syncs it,
 // end-to-end encrypted, with your other machines and phone (see lib/store.js).
 import GObject from 'gi://GObject';
@@ -55,30 +55,16 @@ function isTerminal(win) {
     return categories.split(';').includes('TerminalEmulator') || TERMINAL_RE.test(win.get_wm_class() ?? '');
 }
 
-/** Image size from its header, without decoding it. */
-function imageSize(bytes) {
-    let size = null;
-    const loader = new GdkPixbuf.PixbufLoader();
-    loader.connect('size-prepared', (_l, width, height) => { size = { width, height }; });
-    try {
-        for (let off = 0; off < bytes.length && !size; off += 4096) loader.write(bytes.subarray(off, off + 4096));
-    } finally {
-        try { loader.close(); } catch { /* stopped early on purpose */ }
-    }
-    return size;
-}
-
-/** Decode an image at thumbnail size, in a thread. Resolves to { width, height, thumb } or null. */
+/** Decode an image in a thread and make a thumbnail. Resolves to { width, height, thumb } or null. */
 async function makeThumbnail(gbytes) {
     try {
-        const size = imageSize(gbytes.toArray());
-        if (!size) return null;
-        const stream = Gio.MemoryInputStream.new_from_bytes(gbytes);
-        const scale = Math.min(1, THUMB_PX / Math.max(size.width, size.height));
-        const pixbuf = await GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream,
-            Math.max(1, Math.round(size.width * scale)), Math.max(1, Math.round(size.height * scale)), false, null);
-        const [ok, thumb] = pixbuf.save_to_bufferv('png', [], []);
-        return ok ? { ...size, thumb } : null;
+        const pixbuf = await GdkPixbuf.Pixbuf.new_from_stream_async(Gio.MemoryInputStream.new_from_bytes(gbytes), null);
+        const { width, height } = pixbuf;
+        const scale = Math.min(1, THUMB_PX / Math.max(width, height));
+        const small = scale === 1 ? pixbuf : pixbuf.scale_simple(Math.max(1, Math.round(width * scale)),
+            Math.max(1, Math.round(height * scale)), GdkPixbuf.InterpType.BILINEAR);
+        const [ok, thumb] = small.save_to_bufferv('png', [], []);
+        return ok ? { width, height, thumb } : null;
     } catch (e) {
         console.warn(`ClipCloud: cannot read copied image: ${e.message}`);
         return null;
@@ -320,7 +306,7 @@ class Indicator extends PanelMenu.Button {
     }
 });
 
-Gio._promisify(GdkPixbuf.Pixbuf, 'new_from_stream_at_scale_async', 'new_from_stream_finish');
+Gio._promisify(GdkPixbuf.Pixbuf, 'new_from_stream_async', 'new_from_stream_finish');
 
 export default class ClipCloudExtension extends Extension {
     enable() {

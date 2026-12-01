@@ -25,7 +25,11 @@ start)
         dconf write /org/gnome/shell/enabled-extensions "['"'"'unsafe-mode@clipcloud.test'"'"', '"'"'clipcloud@mr-ceo7'"'"']"
         dconf write /org/gnome/shell/disable-user-extensions false
         dconf write /org/gnome/shell/welcome-dialog-last-shown-version "'"'"'99'"'"'"
-        exec gnome-shell --headless --virtual-monitor 1280x800 --wayland-display cc-nest --no-x11 --sm-disable
+        flags=
+        for f in --no-x11 --sm-disable; do # dropped in newer GNOME versions
+            gnome-shell --help 2>/dev/null | grep -q -e "$f" && flags="$flags $f"
+        done
+        exec gnome-shell --headless --virtual-monitor 1280x800 --wayland-display cc-nest $flags
     ' > "$NEST/shell.log" 2>&1 &
     echo $! > "$NEST/pid"
     for _ in $(seq 1 100); do [ -s "$NEST/bus" ] && [ -S "${XDG_RUNTIME_DIR}/cc-nest" ] && break; sleep 0.2; done

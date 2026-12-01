@@ -40,7 +40,7 @@ someone else's server, readable by them. ClipCloud does neither:
 
 ## Install
 
-On each GNOME machine (GNOME Shell 48):
+On each GNOME machine (GNOME Shell 48 or 49):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mr-ceo7/clipcloud/main/install.sh | bash
@@ -183,8 +183,8 @@ The `-v` deletes all stored history.
 **The icon doesn't appear after installing.** Log out and back in. Check
 `gnome-extensions info clipcloud@mr-ceo7` and `journalctl --user -b | grep -i clipcloud`.
 
-**"ClipCloud currently supports GNOME Shell 48 only."** It has only been tested on GNOME 48 so
-far. Check yours with `gnome-shell --version`.
+**"ClipCloud currently supports GNOME Shell 48 and 49 only."** It has only been tested on those
+two so far. Check yours with `gnome-shell --version`.
 
 **The menu says OFFLINE.** Open `https://your-host/api/health` in a browser; it should say
 `{"ok":true}`. On the server: `cd ~/clipcloud-server/deploy && docker compose logs`.

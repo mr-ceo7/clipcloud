@@ -2,7 +2,7 @@
   "uuid": "clipcloud@mr-ceo7",
   "name": "ClipCloud",
   "description": "Clipboard history that syncs, end-to-end encrypted, across your machines and phone through your own server.",
-  "shell-version": ["48"],
+  "shell-version": ["48", "49"],
   "settings-schema": "org.gnome.shell.extensions.clipcloud",
   "url": "https://github.com/mr-ceo7/clipcloud",
   "version": 1

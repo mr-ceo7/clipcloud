@@ -8,7 +8,7 @@ set -euo pipefail
 REPO="mr-ceo7/clipcloud"
 BRANCH="${CLIPCLOUD_BRANCH:-main}"
 UUID="clipcloud@mr-ceo7"
-SUPPORTED_SHELL="48"
+SUPPORTED_SHELLS="48 49"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -16,11 +16,13 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 say "=== Installing ClipCloud (GNOME extension) ==="
 
 for cmd in gnome-shell gnome-extensions tar; do
-    command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' not found. ClipCloud needs GNOME Shell $SUPPORTED_SHELL."
+    command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' not found. ClipCloud needs GNOME Shell (${SUPPORTED_SHELLS// / or })."
 done
 shell_major="$(gnome-shell --version | grep -oE '[0-9]+' | head -1)"
-[ "$shell_major" = "$SUPPORTED_SHELL" ] || \
-    die "this is GNOME Shell $shell_major; ClipCloud currently supports GNOME Shell $SUPPORTED_SHELL only."
+case " $SUPPORTED_SHELLS " in
+    *" $shell_major "*) ;;
+    *) die "this is GNOME Shell $shell_major; ClipCloud currently supports GNOME Shell ${SUPPORTED_SHELLS// / and } only." ;;
+esac
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
