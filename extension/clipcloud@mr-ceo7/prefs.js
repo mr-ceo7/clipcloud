@@ -6,8 +6,9 @@ import Gio from 'gi://Gio';
 import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 import { Api, normalizeServerUrl } from './lib/api.js';
-import { generateKey, makeSetupCode, openJson, parseSetupCode } from './lib/crypto.js';
-import { cacheDir, deleteCredentials, loadCredentials, saveCredentials } from './lib/credentials.js';
+import { fromBase64, generateKey, generateToken, makeSetupCode, open, openJson, parseSetupCode, seal, toBase64 } from './lib/crypto.js';
+import { cacheDir, deleteCredentials, loadCredentials, promotePending, readCache, saveCredentials } from './lib/credentials.js';
+import { changeKey } from './lib/rekey.js';
 
 const encoder = new TextEncoder();
 
@@ -16,17 +17,24 @@ function copyToClipboard(text) {
     clipboard.set_content(Gdk.ContentProvider.new_for_bytes('text/plain;charset=utf-8', new GLib.Bytes(encoder.encode(text))));
 }
 
-function confirm(parent, heading, body, action) {
+/** Ask with Cancel plus the given { id: label } actions. Resolves to the chosen id or 'cancel'. */
+function choose(parent, heading, body, actions) {
     return new Promise((resolve) => {
         const dialog = new Adw.AlertDialog({ heading, body });
         dialog.add_response('cancel', 'Cancel');
-        dialog.add_response('ok', action);
-        dialog.set_response_appearance('ok', Adw.ResponseAppearance.DESTRUCTIVE);
+        for (const [id, label] of Object.entries(actions)) {
+            dialog.add_response(id, label);
+            dialog.set_response_appearance(id, Adw.ResponseAppearance.DESTRUCTIVE);
+        }
         dialog.set_default_response('cancel');
-        dialog.connect('response', (_d, r) => resolve(r === 'ok'));
+        dialog.set_close_response('cancel');
+        dialog.connect('response', (_d, r) => resolve(r));
         dialog.present(parent);
     });
 }
+
+const KEY_CHANGE_TEXT = 'Your history is re-encrypted with a new key and every other device is signed out, ' +
+    'including ones you still use. Each rejoins with a new setup code.';
 
 function clearCache() {
     for (const name of ['history.json', 'queue.json']) {
@@ -88,7 +96,7 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
 
         const fresh = this._addGroup(new Adw.PreferencesGroup({
             title: 'Or set up your first device',
-            description: 'Creates a new encryption key. Do this once: your other devices then join with this machine’s setup code.',
+            description: 'Creates a new encryption key. Do this once: your other devices then join with a setup code made on this machine.',
         }));
         const urlRow = new Adw.EntryRow({ title: 'Server address (e.g. https://clip.example.com)' });
         const secretRow = new Adw.PasswordEntryRow({ title: 'Pairing secret (PAIR_SECRET on the server)' });
@@ -104,8 +112,8 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
         joinButton.connect('activated', async () => {
             busy(true);
             try {
-                const { serverUrl, pairSecret, key } = parseSetupCode(codeRow.text);
-                await this._pair({ serverUrl, pairSecret, key, name: nameRow.text });
+                const { serverUrl, invite, key } = parseSetupCode(codeRow.text);
+                await this._pair({ serverUrl, invite, key, name: nameRow.text });
             } catch (e) {
                 this._toast(e.message);
             } finally {
@@ -119,7 +127,7 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
                 if (!secretRow.text) throw new Error('enter the pairing secret');
                 await this._pair({
                     serverUrl: normalizeServerUrl(urlRow.text),
-                    pairSecret: secretRow.text,
+                    secret: secretRow.text,
                     key: generateKey(),
                     name: freshName.text,
                     fresh: true,
@@ -132,10 +140,10 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
         });
     }
 
-    async _pair({ serverUrl, pairSecret, key, name, fresh = false }) {
+    async _pair({ serverUrl, secret, invite, key, name, fresh = false }) {
         name = name.trim() || GLib.get_host_name();
         const api = new Api({ serverUrl });
-        const { device, token } = await api.pair({ secret: pairSecret, name, platform: 'gnome' });
+        const { device, token } = await api.pair({ secret, invite, name, platform: 'gnome' });
         api.token = token;
 
         // A fresh key on a server that already holds history means two keys in use.
@@ -143,13 +151,13 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
         const foreign = items.filter((r) => { try { openJson(key, r.enc); return false; } catch { return true; } });
         api.destroy();
         if (fresh && foreign.length) {
-            this._toast('This server already has history made with another key. Join with that device’s setup code instead.');
+            this._toast('This server holds history from devices that are gone, so nothing can read it. Reset the server first (see the README).');
             await new Api({ serverUrl, token }).revokeDevice(device.id).catch(() => {});
             return;
         }
 
         clearCache();
-        saveCredentials({ serverUrl, pairSecret, key, deviceId: device.id, deviceName: name, token });
+        saveCredentials({ serverUrl, key, deviceId: device.id, deviceName: name, token });
         this._toast(`Connected as “${name}”`);
         this._buildSync();
     }
@@ -158,8 +166,6 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
 
     _buildPaired(creds) {
         const api = new Api({ serverUrl: creds.serverUrl, token: creds.token });
-        const code = makeSetupCode({ serverUrl: creds.serverUrl, pairSecret: creds.pairSecret, key: creds.key });
-        const phoneLink = `${creds.serverUrl}/#setup=${code}`;
 
         const me = this._addGroup(new Adw.PreferencesGroup({ title: 'This machine' }));
         const serverRow = new Adw.ActionRow({ title: 'Server', subtitle: creds.serverUrl, subtitle_selectable: true });
@@ -169,7 +175,7 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
             try {
                 const name = nameRow.text.trim();
                 await api.renameMe(name);
-                saveCredentials({ ...creds, deviceName: name });
+                saveCredentials({ ...(loadCredentials() ?? creds), deviceName: name });
                 this._toast('Renamed');
             } catch (e) {
                 this._toast(e.message);
@@ -179,24 +185,32 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
 
         const add = this._addGroup(new Adw.PreferencesGroup({
             title: 'Add another device',
-            description: 'The setup code contains your encryption key and pairing secret. Treat it like a password.',
+            description: 'Each code works once, within 10 minutes. It contains your encryption key, so treat it like a password.',
         }));
-        const copyRow = (title, subtitle, value, toast) => {
+        const inviteRow = (title, subtitle, wrap, toast) => {
             const row = new Adw.ActionRow({ title, subtitle });
-            const button = new Gtk.Button({ icon_name: 'edit-copy-symbolic', valign: Gtk.Align.CENTER, tooltip_text: 'Copy' });
+            const button = new Gtk.Button({ icon_name: 'edit-copy-symbolic', valign: Gtk.Align.CENTER, tooltip_text: 'Create and copy' });
             button.add_css_class('flat');
-            button.connect('clicked', () => {
-                copyToClipboard(value);
-                this._toast(toast);
+            button.connect('clicked', async () => {
+                button.sensitive = false;
+                try {
+                    const { invite } = await api.createInvite();
+                    copyToClipboard(wrap(makeSetupCode({ serverUrl: creds.serverUrl, invite, key: creds.key })));
+                    this._toast(toast);
+                } catch (e) {
+                    this._toast(e.message);
+                } finally {
+                    button.sensitive = true;
+                }
             });
             row.add_suffix(button);
             row.activatable_widget = button;
             add.add(row);
         };
-        copyRow('Setup code for another machine', 'Paste it in ClipCloud Settings on that machine.', code,
-            'Setup code copied. It is not saved to the clipboard history.');
-        copyRow('Link for your phone', 'Open it on the phone, then “Add to Home screen”.', phoneLink,
-            'Phone link copied. It is not saved to the clipboard history.');
+        inviteRow('Setup code for another machine', 'Paste it in ClipCloud Settings on that machine.', (code) => code,
+            'Setup code copied. Use it within 10 minutes; it is not saved to the history.');
+        inviteRow('Link for your phone', 'Open it on the phone, then “Add to Home screen”.', (code) => `${creds.serverUrl}/#setup=${code}`,
+            'Phone link copied. Use it within 10 minutes; it is not saved to the history.');
 
         const devices = this._addGroup(new Adw.PreferencesGroup({ title: 'Devices' }));
         const refresh = new Gtk.Button({ icon_name: 'view-refresh-symbolic', valign: Gtk.Align.CENTER, tooltip_text: 'Refresh' });
@@ -218,12 +232,15 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
                         const remove = new Gtk.Button({ icon_name: 'user-trash-symbolic', valign: Gtk.Align.CENTER, tooltip_text: 'Remove device' });
                         remove.add_css_class('flat');
                         remove.connect('clicked', async () => {
-                            const ok = await confirm(this._window, `Remove “${d.name}”?`,
-                                'It stops syncing immediately. To bring it back it must pair again with the setup code.', 'Remove');
-                            if (!ok) return;
+                            const choice = await choose(this._window, `Remove “${d.name}”?`,
+                                'It is signed out at once and needs a new setup code to come back. It may keep history it already downloaded ' +
+                                `and the current key. If it was lost or stolen, change the key too. ${KEY_CHANGE_TEXT}`,
+                                { remove: 'Remove', rekey: 'Remove and change key' });
+                            if (choice === 'cancel') return;
                             try {
                                 await api.revokeDevice(d.id);
                                 await loadDevices();
+                                if (choice === 'rekey') await startKeyChange();
                             } catch (e) {
                                 this._toast(e.message);
                             }
@@ -234,22 +251,61 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
                     rows.push(row);
                 }
             } catch (e) {
-                const row = new Adw.ActionRow({ title: 'Could not load devices', subtitle: GLib.markup_escape_text(e.message, -1) });
+                const row = new Adw.ActionRow({ title: 'Could not load devices', subtitle: GLib.markup_escape_text(e.status === 401
+                    ? 'This machine was removed or the key was changed elsewhere. Disconnect it below, then join with a new setup code.'
+                    : e.message, -1) });
                 devices.add(row);
                 rows.push(row);
             }
         };
         refresh.connect('clicked', loadDevices);
+
+        const keyGroup = this._addGroup(new Adw.PreferencesGroup({ title: 'Encryption key' }));
+        const keyRow = new Adw.ActionRow({
+            title: 'Change the key',
+            subtitle: 'After losing a device or sharing a setup code by mistake.',
+        });
+        const keyButton = new Gtk.Button({ label: 'Change…', valign: Gtk.Align.CENTER });
+        keyRow.add_suffix(keyButton);
+        keyRow.activatable_widget = keyButton;
+        keyGroup.add(keyRow);
+        const startKeyChange = async () => {
+            keyButton.sensitive = false;
+            try {
+                await this._changeKey(api, (done, total) => { keyRow.subtitle = `Re-encrypting ${done} of ${total}. Keep this window open.`; });
+                this._toast('Key changed. Rejoin your other devices with new setup codes.');
+                this._buildSync();
+            } catch (e) {
+                keyRow.subtitle = 'The key was not changed.';
+                this._toast(e.message);
+                keyButton.sensitive = true;
+            }
+        };
+        keyButton.connect('clicked', async () => {
+            if (await choose(this._window, 'Change the encryption key?', KEY_CHANGE_TEXT, { rekey: 'Change key' }) === 'rekey')
+                await startKeyChange();
+        });
+
+        // A change interrupted after the server had made it: switch to the new key now.
+        if (creds.pending) {
+            api.checkToken(creds.pending.token).then((finished) => {
+                if (!finished) return;
+                promotePending(creds);
+                this._buildSync();
+            }).catch(() => {});
+        }
         loadDevices();
 
         const danger = this._addGroup(new Adw.PreferencesGroup());
         const disconnect = new Adw.ButtonRow({ title: 'Disconnect this machine' });
         disconnect.add_css_class('destructive-action');
         disconnect.connect('activated', async () => {
-            const ok = await confirm(this._window, 'Disconnect this machine?',
-                'It is removed from your devices and its local history cache is deleted. History on the server and other devices stays.',
-                'Disconnect');
-            if (!ok) return;
+            const count = await api.devices().then((r) => r.devices.length).catch(() => 0);
+            const choice = await choose(this._window, 'Disconnect this machine?', count === 1
+                ? 'This is your only device, and the only copy of the encryption key is here. Once it is gone, the history on the server can never be read again.'
+                : 'It is removed from your devices and its local history cache is deleted. History on the server and other devices stays.',
+            { disconnect: 'Disconnect' });
+            if (choice !== 'disconnect') return;
             await api.revokeDevice(creds.deviceId).catch(() => {});
             deleteCredentials();
             clearCache();
@@ -257,6 +313,33 @@ export default class ClipCloudPrefs extends ExtensionPreferences {
             this._buildSync();
         });
         danger.add(disconnect);
+    }
+
+    async _changeKey(api, onProgress) {
+        let creds = loadCredentials();
+        if (!creds) throw new Error('this machine is not connected');
+        if (creds.pending && await api.checkToken(creds.pending.token)) {
+            promotePending(creds); // the last attempt had gone through after all
+            return;
+        }
+        const queued = JSON.parse(readCache('queue.json') ?? 'null')?.queue ?? [];
+        if (queued.length) throw new Error('Some copies have not synced yet. Wait a moment and try again.');
+        const newKey = generateKey();
+        const newToken = generateToken();
+        await changeKey({
+            remote: api.rekeyRemote(),
+            crypto: { open, seal, toBase64, fromBase64 },
+            oldKey: creds.key,
+            newKey,
+            newToken,
+            prepare: () => {
+                creds = { ...loadCredentials(), pending: { key: newKey, token: newToken } };
+                saveCredentials(creds);
+            },
+            onProgress,
+        });
+        const now = loadCredentials(); // the extension may have switched already
+        if (now.pending) promotePending(now);
     }
 
     // ---- behaviour ----------------------------------------------------------

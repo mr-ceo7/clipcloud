@@ -17,13 +17,13 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import { ClipStore } from './lib/store.js';
-import { configDir, credentialsPath, loadCredentials } from './lib/credentials.js';
+import { configDir, credentialsPath, loadCredentials, promotePending } from './lib/credentials.js';
 
 const CLIPBOARD = St.ClipboardType.CLIPBOARD;
 const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp'];
 const TEXT_MIMES = ['text/plain;charset=utf-8', 'text/plain', 'UTF8_STRING', 'STRING', 'TEXT'];
 // Setup codes carry the sync key: never put them in the synced history.
-const SETUP_CODE_RE = /(^|#setup=)cc1\.[A-Za-z0-9_-]{40,}\s*$/;
+const SETUP_CODE_RE = /(^|#setup=)cc\d+\.[A-Za-z0-9_-]{40,}\s*$/;
 const THUMB_PX = 160;
 const TERMINAL_RE = /term(inal)?\b|konsole|kitty|alacritty|\bfoot\b|wezterm|ptyxis|\bkgx\b|org\.gnome\.console|tilix|terminator|ghostty|guake|blackbox/i;
 
@@ -364,19 +364,40 @@ export default class ClipCloudExtension extends Extension {
 
     _startStore() {
         const creds = loadCredentials();
-        if (this.store && creds && creds.token === this.store.creds.token) return;
+        if (this.store && creds && creds.token === this.store.creds.token) {
+            this._finishKeyChange();
+            return;
+        }
+        const oldKey = creds && this.store?.deviceId === creds.deviceId ? this.store.creds.key : null;
         this.store?.stop();
         this.store = null;
         if (creds) {
             this.store = new ClipStore({
                 creds,
+                oldKey,
                 onChange: () => this._indicator?.markDirty(),
-                onStatus: () => this._indicator?.updateStatus(),
+                onStatus: () => {
+                    this._indicator?.updateStatus();
+                    this._finishKeyChange();
+                },
                 onIncoming: (item) => this._onIncoming(item),
             });
             this.store.start();
         }
         this._indicator?.updateStatus();
+    }
+
+    /** A key change made here that Settings could not finish (it crashed or lost the connection). */
+    async _finishKeyChange() {
+        const store = this.store;
+        if (store?.status !== 'unauthorized' || !loadCredentials()?.pending) return;
+        try {
+            const creds = loadCredentials();
+            if (await store.api.checkToken(creds.pending.token) && this.store === store && loadCredentials()?.pending?.token === creds.pending.token)
+                promotePending(creds); // the file monitor restarts the store
+        } catch (e) {
+            console.warn(`ClipCloud: cannot check the key change yet: ${e.message}`);
+        }
     }
 
     // ---- clipboard -> history ----------------------------------------------

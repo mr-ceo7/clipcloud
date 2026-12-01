@@ -34,7 +34,7 @@
   <form id="setup-form" autocomplete="off">
     <label class="field">
       <span class="label">Setup code</span>
-      <textarea id="setup-code" rows="3" spellcheck="false" autocapitalize="off" required placeholder="cc1.…"></textarea>
+      <textarea id="setup-code" rows="3" spellcheck="false" autocapitalize="off" required placeholder="cc2.…"></textarea>
     </label>
     <label class="field">
       <span class="label">Name for this device</span>
@@ -93,8 +93,12 @@
   <ul id="devices" class="devices"></ul>
 
   <h3 class="section-label">Add another device</h3>
-  <p class="fineprint">The setup code contains your encryption key. Treat it like a password.</p>
+  <p class="fineprint">Each setup code works once, within 10 minutes. It contains your encryption key, so treat it like a password.</p>
   <button class="secondary" id="copy-setup">Copy setup code</button>
+
+  <h3 class="section-label">Encryption key</h3>
+  <p class="fineprint">After losing a device, remove it above and then change the key. Your other devices are signed out and rejoin with new setup codes.</p>
+  <button class="secondary" id="change-key">Change the key</button>
 
   <hr>
   <button class="danger" id="disconnect">Disconnect this device</button>

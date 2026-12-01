@@ -72,7 +72,9 @@ the ClipCloud server and Caddy, which gets a Let's Encrypt certificate automatic
 end it prints the **pairing secret**. You need it once, when you set up your first device.
 
 **Already running nginx, Caddy or Traefik?** The installer notices ports 80/443 are taken
-and skips the bundled Caddy. Point your proxy at `http://127.0.0.1:8787`; it must pass
+and skips the bundled Caddy. Point your proxy at `http://127.0.0.1:8787` (if the proxy itself
+runs in Docker, put both containers on one Docker network and use `http://clipcloud:8787`
+instead); it must pass
 WebSocket upgrades on `/ws` and allow 20 MB request bodies. A Caddy example:
 
 ```
@@ -100,12 +102,12 @@ deleted automatically. After editing, run `docker compose up -d` in that folder.
 1. **First machine.** Click the clipboard icon in the top bar, then **Settings**. Under
    *Or set up your first device*, enter your server address and the pairing secret, then
    **Create sync key and connect**. This creates your encryption key.
-2. **Every other machine.** On the first machine, Settings shows a **setup code**. Copy it,
-   and on the new machine paste it under *Join with a setup code*.
+2. **Every other machine.** In Settings on a connected machine, copy a **setup code**, and on
+   the new machine paste it under *Join with a setup code*. A code works once, for 10 minutes.
 3. **Copy something.** It shows up on your other machines straight away.
 
-The setup code contains your encryption key. Anyone who has it can read your history, so
-treat it like a password. ClipCloud never saves it into the clipboard history.
+A setup code contains your encryption key, so treat it like a password, even after it has
+been used. ClipCloud never saves it into the clipboard history.
 
 ## Your phone
 
@@ -136,9 +138,13 @@ Copied files are not synced, only text and images.
 
 - Items are sealed on the device with XSalsa20-Poly1305 (TweetNaCl `secretbox`) under a
   random 256-bit key. The server never sees the key or your plaintext.
-- Each device has its own token. Remove a lost device in Settings → Devices and it is cut
-  off immediately.
-- Pairing needs the server's pairing secret and is rate-limited.
+- Each device has its own token. Remove a device in Settings → Devices and its token stops
+  working at once; it cannot rejoin without a new setup code.
+- If a device was lost or stolen, choose **Remove and change key**. That re-encrypts your
+  history with a new key and signs out every other device, so each has to rejoin. What the
+  lost device already downloaded, it can still read.
+- Setup codes are single-use and expire after 10 minutes. The server's pairing secret only
+  sets up the first device. Pairing attempts are rate-limited.
 - The phone link carries the setup code in the URL `#fragment`, which browsers don't send
   to servers, and the app removes it from the address bar.
 
@@ -185,7 +191,16 @@ far. Check yours with `gnome-shell --version`.
 
 **"N items use a different sync key and are hidden."** A device was set up with *Create sync
 key* instead of joining with a setup code, so it encrypted with its own key. Disconnect that
-device in its Settings and join again with the setup code.
+device in its Settings and join again with a new setup code.
+
+**DEVICE REMOVED, or "the key was changed".** This device was removed, or someone changed the
+key on another device. In Settings choose *Disconnect this machine*, then join again with a
+new setup code from a device that is still connected.
+
+**All devices are gone.** The key existed only on them, so the history cannot be read any more.
+To start over, in `~/clipcloud-server/deploy` run
+`docker compose exec clipcloud node src/reset.js --yes`, then `docker compose restart clipcloud`.
+This deletes every device and all history; then set up a first device again.
 
 **The phone says "Clipboard access was blocked".** Copying needs a tap; some browsers also
 ask for permission the first time you use *Paste from clipboard*.

@@ -1,5 +1,6 @@
 // A command-line ClipCloud device, for testing.
 //   node peer.mjs pair <setupCode> <name>     -> writes ./peer-creds.json (or $PEER_CREDS)
+//   node peer.mjs invite                       -> prints a setup code for another device
 //   node peer.mjs list                         -> decrypted history as JSON
 //   node peer.mjs send-text <text>
 //   node peer.mjs send-image <file.png>
@@ -31,14 +32,18 @@ const load = () => {
 };
 
 if (cmd === 'pair') {
-    const { serverUrl, pairSecret, key } = c.parseSetupCode(args[0]);
+    const { serverUrl, invite, key } = c.parseSetupCode(args[0]);
     const res = await fetch(`${serverUrl}/api/pair`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ secret: pairSecret, name: args[1] ?? 'peer', platform: 'cli' }),
+        body: JSON.stringify({ invite, name: args[1] ?? 'peer', platform: 'cli' }),
     });
     const { device, token } = await res.json();
     writeFileSync(CREDS, JSON.stringify({ serverUrl, token, deviceId: device.id, key: c.toBase64Url(key) }));
     console.log(`paired as ${device.id}`);
+} else if (cmd === 'invite') {
+    const creds = load();
+    const { invite } = await api(creds, 'POST', '/api/invites');
+    console.log(c.makeSetupCode({ serverUrl: creds.serverUrl, invite, key: creds.key }));
 } else if (cmd === 'list') {
     const creds = load();
     const { items } = await api(creds, 'GET', '/api/items?limit=50');
@@ -64,6 +69,6 @@ if (cmd === 'pair') {
     writeFileSync(args[1], c.open(creds.key, await api(creds, 'GET', `/api/items/${args[0]}/blob`)));
     console.log(`wrote ${args[1]}`);
 } else {
-    console.error('usage: pair | list | send-text | send-image | blob');
+    console.error('usage: pair | invite | list | send-text | send-image | blob');
     process.exit(2);
 }

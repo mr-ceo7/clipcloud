@@ -33,7 +33,15 @@ async function call(method, path, { token, body, clientId } = {}) {
     return { status: res.status, json, text, headers: res.headers };
 }
 
-const pair = async (name) => (await call('POST', '/api/pair', { body: { secret: SECRET, name, platform: 'test' } })).json;
+// The first device uses the secret; later ones are invited by it.
+let first = null;
+async function pair(name) {
+    let body = { secret: SECRET };
+    if (first) body = { invite: (await call('POST', '/api/invites', { token: first.token })).json.invite };
+    const { json } = await call('POST', '/api/pair', { body: { ...body, name, platform: 'test' } });
+    first ??= json;
+    return json;
+}
 
 function connect(token, clientId) {
     return new Promise((resolve, reject) => {
@@ -174,13 +182,95 @@ test('revoking a device kills its token and websocket', async () => {
     assert.ok(!names.includes('stolen-laptop'));
 });
 
+test('a removed device cannot come back: secret, old invites and token all fail', async () => {
+    const keeper = await pair('keeper-2');
+    const lost = await pair('lost');
+    const { invite } = (await call('POST', '/api/invites', { token: lost.token })).json;
+    await call('DELETE', `/api/devices/${lost.device.id}`, { token: keeper.token });
+    assert.equal((await call('POST', '/api/pair', { body: { secret: SECRET, name: 'lost' } })).status, 409);
+    assert.equal((await call('POST', '/api/pair', { body: { invite, name: 'lost' } })).status, 403);
+    assert.equal((await call('POST', '/api/invites', { token: lost.token })).status, 401);
+});
+
+test('invites work once, expire, and only the newest three per device are kept', async () => {
+    const dev = await pair('inviter');
+    const make = async () => (await call('POST', '/api/invites', { token: dev.token })).json.invite;
+    const join = async (invite, name = 'joiner') => (await call('POST', '/api/pair', { body: { invite, name } })).status;
+    assert.equal((await call('POST', '/api/invites')).status, 401);
+
+    const once = await make();
+    assert.equal(await join(once, ''), 400, 'a bad name does not use up the invite');
+    assert.equal(await join(once), 201);
+    assert.equal(await join(once), 403);
+
+    const old = await make();
+    clock += 10 * 60_000;
+    assert.equal(await join(old), 403, 'expired');
+
+    const four = [await make(), await make(), await make(), await make()];
+    assert.deepEqual([await join(four[0]), await join(four[1]), await join(four[3])], [403, 201, 201]);
+    assert.equal(await join({ $ne: 1 }), 403);
+    clock += 16 * 60_000; // clear the failed attempts above
+});
+
+test('key change: all items swap at once, everyone else is signed out, the new token takes over', async () => {
+    const me = await pair('rekeyer');
+    const other = await pair('other');
+    const wsOther = await connect(other.token, 'o');
+    const closed = new Promise((r) => wsOther.ws.on('close', (code) => r(code)));
+    const { invite } = (await call('POST', '/api/invites', { token: other.token })).json;
+    const add = async (body) => (await call('POST', '/api/items', { token: other.token, body })).json.item.id;
+    const text = await add({ kind: 'text', enc: b64('old-text') });
+    const image = await add({ kind: 'image', enc: b64('old-meta'), blob: b64('old-blob') });
+    const token = 'N'.repeat(43);
+    const stage = (id, body) => call('PUT', `/api/rekey/${id}`, { token: me.token, body });
+    const commit = (t = token) => call('POST', '/api/rekey/commit', { token: me.token, body: { token: t } });
+
+    const { items } = (await call('POST', '/api/rekey', { token: me.token })).json;
+    assert.deepEqual(items.find((i) => i.id === image), { id: image, hasBlob: true });
+    assert.equal((await stage('nope', { enc: b64('x') })).status, 404);
+    assert.equal((await stage(text, { enc: b64('x'), blob: b64('y') })).status, 400);
+    assert.equal((await stage(image, { enc: b64('x') })).status, 400);
+    assert.equal((await commit('short')).status, 400);
+
+    for (const { id, hasBlob } of items)
+        assert.equal((await stage(id, id === text || id === image ? { enc: b64('new'), ...(hasBlob && { blob: b64('new-blob') }) } : { keep: true })).status, 204);
+    const late = await add({ kind: 'text', enc: b64('late') });
+    assert.deepEqual((await commit()).json, { done: false, missing: [{ id: late, hasBlob: false }] });
+    assert.equal(cc.db.getItem(text).enc, b64('old-text'), 'nothing changes before the commit');
+    assert.equal((await call('GET', '/api/me', { token: other.token })).status, 200);
+
+    // another device's half-finished change must not count towards ours
+    await call('POST', '/api/rekey', { token: other.token });
+    await call('PUT', `/api/rekey/${late}`, { token: other.token, body: { enc: b64('theirs') } });
+    assert.equal((await commit()).json.done, false);
+
+    await stage(late, { enc: b64('new-late') });
+    assert.deepEqual((await commit()).json, { done: true, missing: [] });
+    assert.equal(await closed, 4001);
+    assert.deepEqual([cc.db.getItem(text).enc, cc.db.getItem(image).enc, cc.db.getItem(late).enc], [b64('new'), b64('new'), b64('new-late')]);
+    assert.equal(Buffer.from(cc.db.getBlob(image)).toString(), 'new-blob');
+    for (const t of [me.token, other.token, first.token]) assert.equal((await call('GET', '/api/me', { token: t })).status, 401);
+    assert.equal((await call('GET', '/api/me', { token })).json.device.id, me.device.id);
+    assert.equal((await call('GET', '/api/devices', { token })).json.devices.length, 1);
+    assert.equal((await call('POST', '/api/pair', { body: { invite, name: 'x' } })).status, 403, 'invites from before are cancelled');
+    first = { ...me, token };
+});
+
+test('with no device left, the secret can set up a first one again', async () => {
+    await call('DELETE', `/api/devices/${first.device.id}`, { token: first.token });
+    first = null;
+    assert.ok((await pair('newcomer')).token);
+});
+
 test('websocket rejects a bad token', async () => {
     await assert.rejects(connect('y'.repeat(43)), /closed 4001/);
 });
 
 test('pairing is rate limited after repeated failures', async () => {
     for (let i = 0; i < 10; i++) await call('POST', '/api/pair', { body: { secret: 'wrong', name: 'x' } });
-    assert.equal((await call('POST', '/api/pair', { body: { secret: SECRET, name: 'x' } })).status, 429);
+    const { invite } = (await call('POST', '/api/invites', { token: first.token })).json;
+    assert.equal((await call('POST', '/api/pair', { body: { invite, name: 'x' } })).status, 429);
     clock += 16 * 60_000;
-    assert.equal((await call('POST', '/api/pair', { body: { secret: SECRET, name: 'x' } })).status, 201);
+    assert.ok((await pair('x')).token);
 });

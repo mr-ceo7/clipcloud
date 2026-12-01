@@ -1,6 +1,7 @@
 // ClipCloud PWA. Talks to its own origin; every item is encrypted and
 // decrypted here with the key from the setup code (see crypto.js).
 import * as c from './crypto.js';
+import { changeKey } from './rekey.js';
 
 const $ = (id) => document.getElementById(id);
 const CREDS_KEY = 'clipcloud.creds';
@@ -63,14 +64,40 @@ function loadCreds() {
     try {
         const j = JSON.parse(localStorage.getItem(CREDS_KEY));
         if (!j?.token) return null;
-        return { ...j, key: c.fromBase64Url(j.key) };
+        const creds = { ...j, key: c.fromBase64Url(j.key) };
+        if (j.pending) creds.pending = { key: c.fromBase64Url(j.pending.key), token: j.pending.token };
+        if ('pairSecret' in creds) { // kept by older versions; a removed device could pair again with it
+            delete creds.pairSecret;
+            saveCreds(creds);
+        }
+        return creds;
     } catch {
         return null;
     }
 }
 
 function saveCreds(creds) {
-    localStorage.setItem(CREDS_KEY, JSON.stringify({ ...creds, key: c.toBase64Url(creds.key) }));
+    const out = { ...creds, key: c.toBase64Url(creds.key) };
+    if (creds.pending) out.pending = { key: c.toBase64Url(creds.pending.key), token: creds.pending.token };
+    localStorage.setItem(CREDS_KEY, JSON.stringify(out));
+}
+
+/** Switch to the key and token of a finished key change. */
+function promotePending() {
+    const { pending, ...rest } = state.creds ?? {};
+    if (!pending) return;
+    state.creds = { ...rest, key: pending.key, token: pending.token };
+    saveCreds(state.creds);
+    for (const id of [...state.items.keys()]) removeLocal(id);
+    state.unreadable.clear();
+}
+
+/** Is this token accepted? Throws when the server cannot be asked. */
+async function checkToken(token) {
+    const res = await fetch('/api/me', { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' });
+    if (res.status === 401) return false;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return true;
 }
 
 // -------------------------------------------------------------------- api ---
@@ -81,15 +108,16 @@ async function api(method, path, body, { raw = false } = {}) {
     const headers = { 'x-client-id': state.clientId };
     if (state.creds) headers.authorization = `Bearer ${state.creds.token}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
-    const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    if (res.status === 401 && state.creds) {
+    const token = state.creds?.token;
+    const res = await fetch(path, { method, headers, cache: 'no-store', body: body === undefined ? undefined : JSON.stringify(body) });
+    if (res.status === 401 && state.creds && state.creds.token === token) {
         onUnauthorized();
         throw new Unauthorized('this device was removed');
     }
     if (!res.ok) {
         let msg = `HTTP ${res.status}`;
         try { msg = (await res.json()).error ?? msg; } catch { /* not json */ }
-        throw new Error(msg);
+        throw Object.assign(new Error(msg), { status: res.status });
     }
     if (raw) return new Uint8Array(await res.arrayBuffer());
     return res.status === 204 ? null : res.json();
@@ -329,13 +357,33 @@ function maybeAutoCopy(item) {
         copyItem(item, { quiet: true }).catch(() => {});
 }
 
-function onUnauthorized() {
+async function onUnauthorized() {
+    if (state.rekeying) return; // changeKey() finds out what happened
+    if (state.creds?.pending) {
+        const { token } = state.creds.pending;
+        try {
+            if (await checkToken(token)) {
+                if (state.creds?.pending?.token === token) promotePending();
+                connect();
+                return;
+            }
+        } catch { // offline: keep the new key, try again on the next reconnect
+            setStatus('offline');
+            clearTimeout(state.reconnectTimer);
+            state.reconnectTimer = setTimeout(connect, 10_000);
+            return;
+        }
+    }
+    signOut('This device was removed or the key was changed on another device. Connect it again with a new setup code.');
+}
+
+function signOut(message) {
     localStorage.removeItem(CREDS_KEY);
     state.creds = null;
     try { state.ws?.close(); } catch { /* closed */ }
     state.ws = null;
     for (const id of [...state.items.keys()]) removeLocal(id);
-    showSetup('This device was removed or its token is no longer valid. Connect it again.');
+    showSetup(message);
 }
 
 // ---------------------------------------------------------------- render ---
@@ -403,17 +451,17 @@ function showMain() {
 }
 
 async function pairWithCode(code, name) {
-    const { serverUrl, pairSecret, key } = c.parseSetupCode(code);
+    const { serverUrl, invite, key } = c.parseSetupCode(code);
     if (new URL(serverUrl).origin !== location.origin)
         throw new Error(`This code is for ${serverUrl}. Open that address on your phone instead.`);
     const res = await fetch('/api/pair', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ secret: pairSecret, name, platform: 'phone' }),
+        body: JSON.stringify({ invite, name, platform: 'phone' }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
-    state.creds = { serverUrl, pairSecret, key, token: body.token, deviceId: body.device.id, deviceName: name };
+    state.creds = { serverUrl, key, token: body.token, deviceId: body.device.id, deviceName: name };
     saveCreds(state.creds);
 }
 
@@ -579,20 +627,28 @@ function wire() {
         }
     });
     $('copy-setup').addEventListener('click', async () => {
-        const code = c.makeSetupCode({ serverUrl: state.creds.serverUrl, pairSecret: state.creds.pairSecret, key: state.creds.key });
+        const make = async () => {
+            const { invite } = await api('POST', '/api/invites');
+            return c.makeSetupCode({ serverUrl: state.creds.serverUrl, invite, key: state.creds.key });
+        };
         try {
-            await navigator.clipboard.writeText(code);
-            toast('Setup code copied');
-        } catch {
-            toast('Clipboard access was blocked');
+            // The promise keeps the tap's permission alive on Safari while the server answers.
+            await navigator.clipboard.write([new ClipboardItem({
+                'text/plain': make().then((code) => new Blob([code], { type: 'text/plain' })) })]);
+            toast('Setup code copied. Use it within 10 minutes');
+        } catch (e) {
+            toast(e.name === 'NotAllowedError' ? 'Clipboard access was blocked' : e.message);
         }
     });
+    $('change-key').addEventListener('click', changeKeyClicked);
     $('disconnect').addEventListener('click', async () => {
-        if (!confirm('Disconnect this phone? It is removed from your devices and forgets the encryption key.')) return;
+        const only = await api('GET', '/api/devices').then((r) => r.devices.length === 1).catch(() => false);
+        if (!confirm(only
+            ? 'This is your only device, with the only copy of the encryption key. Once disconnected, the history can never be read again. Disconnect?'
+            : 'Disconnect this phone? It is removed from your devices and forgets the encryption key.')) return;
         await api('DELETE', `/api/devices/${state.creds.deviceId}`).catch(() => {});
         $('settings').close();
-        onUnauthorized();
-        $('setup-error').textContent = '';
+        signOut('');
     });
 
     $('viewer-copy').addEventListener('click', () => viewerItem && copyItem(viewerItem).catch((e) => toast(e.message)));
@@ -601,6 +657,56 @@ function wire() {
         if (img.src) URL.revokeObjectURL(img.src);
         img.removeAttribute('src');
     });
+}
+
+async function changeKeyClicked() {
+    if (!confirm('Change the encryption key? Your history is re-encrypted with a new key and every other device is signed out, ' +
+        'including ones you still use. Each rejoins with a new setup code.')) return;
+    const btn = $('change-key');
+    const label = btn.textContent;
+    btn.disabled = true;
+    state.rekeying = true;
+    let changed = false;
+    try {
+        if (state.creds.pending && await checkToken(state.creds.pending.token)) {
+            changed = true; // the last attempt had gone through after all
+        } else {
+            const pending = { key: c.generateKey(), token: c.generateToken() };
+            const path = (id) => `/api/rekey/${encodeURIComponent(id)}`;
+            await changeKey({
+                remote: {
+                    start: () => api('POST', '/api/rekey'),
+                    item: (id) => api('GET', `/api/items/${id}`),
+                    blob: (id) => api('GET', `/api/items/${id}/blob`, undefined, { raw: true }),
+                    stage: (id, body) => api('PUT', path(id), body),
+                    commit: (token) => api('POST', path('commit'), { token }),
+                    check: checkToken,
+                },
+                crypto: c,
+                oldKey: state.creds.key,
+                newKey: pending.key,
+                newToken: pending.token,
+                prepare: () => saveCreds(state.creds = { ...state.creds, pending }),
+                onProgress: (done, total) => { btn.textContent = `Re-encrypting ${done} of ${total}`; },
+            });
+            changed = true;
+        }
+        promotePending();
+        toast('Key changed. Rejoin your other devices');
+    } catch (e) {
+        toast(e.message);
+    } finally {
+        state.rekeying = false;
+        btn.disabled = false;
+        btn.textContent = label;
+    }
+    // Our old connection was closed by the change, or its closing was ignored while we worked.
+    if (changed) {
+        try { state.ws?.close(); } catch { /* closed */ }
+        state.ws = null;
+        await renderDevices();
+    }
+    connect();
 }
 
 let viewerItem = null;
@@ -626,7 +732,7 @@ async function renderDevices() {
             if (d.id !== state.creds.deviceId) {
                 const rm = el('button', { type: 'button', className: 'link', textContent: 'Remove' });
                 rm.addEventListener('click', async () => {
-                    if (!confirm(`Remove “${d.name}”? It stops syncing until it pairs again.`)) return;
+                    if (!confirm(`Remove “${d.name}”? It is signed out at once and needs a new setup code to come back. If it was lost or stolen, change the encryption key afterwards.`)) return;
                     try {
                         await api('DELETE', `/api/devices/${d.id}`);
                         await renderDevices();
@@ -651,7 +757,7 @@ function boot() {
 
     // A phone link carries the setup code in the #fragment, which browsers never
     // send to the server. Take it and wipe it from the address bar.
-    const m = /#setup=(cc1\.[A-Za-z0-9_-]+)/.exec(location.hash);
+    const m = /#setup=(cc\d+\.[A-Za-z0-9_-]+)/.exec(location.hash);
     if (m) history.replaceState(null, '', location.pathname + location.search);
 
     state.creds = loadCreds();

@@ -67,11 +67,13 @@ export class Api {
         throw new ApiError(status, message);
     }
 
-    pair({ secret, name, platform = 'gnome' }) {
-        return this._send('POST', '/api/pair', { body: { secret, name, platform } });
+    /** Join with an invite, or set up the first device with the pairing secret. */
+    pair({ secret, invite, name, platform = 'gnome' }) {
+        return this._send('POST', '/api/pair', { body: { secret, invite, name, platform } });
     }
 
     me() { return this._send('GET', '/api/me'); }
+    createInvite() { return this._send('POST', '/api/invites'); }
     devices() { return this._send('GET', '/api/devices'); }
     renameMe(name) { return this._send('PATCH', '/api/devices/me', { body: { name } }); }
     revokeDevice(id) { return this._send('DELETE', `/api/devices/${encodeURIComponent(id)}`); }
@@ -81,7 +83,35 @@ export class Api {
     pinItem(id, pinned) { return this._send('PATCH', `/api/items/${encodeURIComponent(id)}`, { body: { pinned } }); }
     deleteItem(id) { return this._send('DELETE', `/api/items/${encodeURIComponent(id)}`); }
     clearItems() { return this._send('DELETE', '/api/items'); }
+    item(id) { return this._send('GET', `/api/items/${encodeURIComponent(id)}`); }
     itemBlob(id) { return this._send('GET', `/api/items/${encodeURIComponent(id)}/blob`, { raw: true }); }
+
+    /** Is this token accepted? Throws when the server cannot be asked. */
+    async checkToken(token) {
+        const api = new Api({ serverUrl: this.serverUrl, token });
+        try {
+            await api.me();
+            return true;
+        } catch (e) {
+            if (e.status === 401) return false;
+            throw e;
+        } finally {
+            api.destroy();
+        }
+    }
+
+    /** What lib/rekey.js needs. */
+    rekeyRemote() {
+        const path = (id) => `/api/rekey/${encodeURIComponent(id)}`;
+        return {
+            start: () => this._send('POST', '/api/rekey'),
+            item: (id) => this.item(id),
+            blob: (id) => this.itemBlob(id),
+            stage: (id, body) => this._send('PUT', path(id), { body }),
+            commit: (token) => this._send('POST', path('commit'), { body: { token } }),
+            check: (token) => this.checkToken(token),
+        };
+    }
 
     /**
      * Open the realtime channel. Resolves once the server accepted our token.

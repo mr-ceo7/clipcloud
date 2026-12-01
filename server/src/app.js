@@ -9,6 +9,11 @@ const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'public')
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
+const OVERHEAD = 41; // secretbox: 24 nonce + 16 tag, plus 1 version byte
+const MAX_META_BYTES = 262_144;
+const INVITE_MS = 10 * 60_000;
+const MAX_INVITES = 3; // per device
+
 class HttpError extends Error {
     constructor(status, message) {
         super(message);
@@ -133,15 +138,26 @@ export function createClipCloud(config) {
 
     api.post('/pair', (req, res) => {
         if (!pairAllowed(req.ip)) throw new HttpError(429, 'too many failed pairing attempts, try later');
-        const { secret, name, platform } = req.body ?? {};
-        if (!secretMatches(secret, pairSecret)) {
-            notePairFailure(req.ip);
-            throw new HttpError(403, 'wrong pairing secret');
+        const { secret, invite, platform } = req.body ?? {};
+        const name = cleanName(req.body?.name); // before an invite is used up
+        if (invite !== undefined) {
+            if (typeof invite !== 'string' || !db.takeInvite(sha256(invite), now())) {
+                notePairFailure(req.ip);
+                throw new HttpError(403, 'this invite was already used, has expired or was cancelled. Make a new one');
+            }
+        } else {
+            if (!secretMatches(secret, pairSecret)) {
+                notePairFailure(req.ip);
+                throw new HttpError(403, 'wrong pairing secret');
+            }
+            // The secret only bootstraps the first device, so a removed device cannot use it to return.
+            if (db.countDevices() > 0)
+                throw new HttpError(409, 'this server already has a device. Make an invite in Settings on that device');
         }
         const token = randomBytes(32).toString('base64url');
         const device = db.addDevice({
             id: randomUUID(),
-            name: cleanName(name),
+            name,
             platform: String(platform ?? '').slice(0, 32),
             tokenHash: sha256(token),
             now: now(),
@@ -153,6 +169,14 @@ export function createClipCloud(config) {
     api.use(requireDevice);
 
     api.get('/me', (req, res) => res.json({ device: req.device, limits: { maxItems, maxDays, maxTextBytes, maxImageBytes } }));
+
+    api.post('/invites', (req, res) => {
+        const invite = randomBytes(32).toString('base64url');
+        const expiresAt = now() + INVITE_MS;
+        db.addInvite({ hash: sha256(invite), deviceId: req.device.id, expiresAt, now: now(), keep: MAX_INVITES });
+        res.set('Cache-Control', 'no-store');
+        res.status(201).json({ invite, expiresAt });
+    });
 
     api.get('/devices', (req, res) => res.json({ devices: db.listDevices() }));
 
@@ -170,6 +194,37 @@ export function createClipCloud(config) {
         res.status(204).end();
     });
 
+    // ---- key change ---------------------------------------------------------
+    api.post('/rekey', (req, res) => res.status(201).json({ items: db.startRekey(req.device.id) }));
+
+    api.put('/rekey/:id', (req, res) => {
+        const item = db.getItem(req.params.id);
+        if (!item) throw new HttpError(404, 'no such item');
+        const { enc, blob, keep } = req.body ?? {};
+        let blobBuf = null;
+        if (keep !== true) {
+            checkBase64(enc, 'enc', item.kind === 'text' ? maxTextBytes + OVERHEAD : MAX_META_BYTES);
+            if (item.hasBlob) {
+                checkBase64(blob, 'blob', maxImageBytes + OVERHEAD);
+                blobBuf = Buffer.from(blob, 'base64');
+            } else if (blob !== undefined) {
+                throw new HttpError(400, 'this item has no blob');
+            }
+        }
+        db.stageItem({ deviceId: req.device.id, itemId: item.id, enc: keep === true ? null : enc, blob: blobBuf, now: now() });
+        res.status(204).end();
+    });
+
+    // The client picks the new token, so a lost response cannot lock it out.
+    api.post('/rekey/commit', (req, res) => {
+        const { token } = req.body ?? {};
+        if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new HttpError(400, 'bad token');
+        const missing = db.commitRekey({ deviceId: req.device.id, tokenHash: sha256(token) });
+        res.json({ done: missing.length === 0, missing });
+        if (missing.length === 0)
+            for (const c of clients) c.ws.close(4001, 'key changed');
+    });
+
     api.get('/items', (req, res) => {
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
         const before = req.query.before ? parseInt(req.query.before, 10) : undefined;
@@ -180,14 +235,12 @@ export function createClipCloud(config) {
     api.post('/items', (req, res) => {
         const { kind, enc, blob } = req.body ?? {};
         if (kind !== 'text' && kind !== 'image') throw new HttpError(400, "kind must be 'text' or 'image'");
-        // secretbox adds 40 bytes (24 nonce + 16 tag) + 1 version byte.
-        const overhead = 41;
         if (kind === 'text') {
-            checkBase64(enc, 'enc', maxTextBytes + overhead);
+            checkBase64(enc, 'enc', maxTextBytes + OVERHEAD);
             if (blob !== undefined) throw new HttpError(400, 'text items have no blob');
         } else {
-            checkBase64(enc, 'enc', 262_144);
-            checkBase64(blob, 'blob', maxImageBytes + overhead);
+            checkBase64(enc, 'enc', MAX_META_BYTES);
+            checkBase64(blob, 'blob', maxImageBytes + OVERHEAD);
         }
         const blobBuf = kind === 'image' ? Buffer.from(blob, 'base64') : null;
         const item = db.addItem({
@@ -231,11 +284,17 @@ export function createClipCloud(config) {
         res.json({ removed });
     });
 
+    api.get('/items/:id', (req, res) => {
+        const item = db.getItem(req.params.id);
+        if (!item) throw new HttpError(404, 'no such item');
+        res.json({ item });
+    });
+
     api.get('/items/:id/blob', (req, res) => {
         const blob = db.getBlob(req.params.id);
         if (!blob) throw new HttpError(404, 'no blob for this item');
         res.set('Content-Type', 'application/octet-stream');
-        res.set('Cache-Control', 'private, max-age=31536000, immutable');
+        res.set('Cache-Control', 'no-store');
         res.send(Buffer.from(blob));
     });
 
@@ -294,6 +353,7 @@ export function createClipCloud(config) {
     }, 30_000);
 
     const pruneTimer = setInterval(() => {
+        db.expire(now());
         for (const id of db.prune({ maxItems, maxDays, now: now() }))
             broadcast({ type: 'delete', id });
     }, 3_600_000);

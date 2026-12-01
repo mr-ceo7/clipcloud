@@ -7,7 +7,9 @@ import { programArgs as args } from 'system';
 const [extDir, serverUrl, pairSecret, tmpDir] = args;
 const { Api } = await import(`file://${extDir}/lib/api.js`);
 const { ClipStore } = await import(`file://${extDir}/lib/store.js`);
-const { generateKey } = await import(`file://${extDir}/lib/crypto.js`);
+const crypto = await import(`file://${extDir}/lib/crypto.js`);
+const { changeKey } = await import(`file://${extDir}/lib/rekey.js`);
+const { generateKey } = crypto;
 
 const say = (line) => { print(line); };
 const sleep = (ms) => new Promise((r) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { r(); return GLib.SOURCE_REMOVE; }));
@@ -21,14 +23,23 @@ async function waitFor(what, cond, ms = 15000) {
 function check(cond, msg) { if (!cond) throw new Error(`check failed: ${msg}`); }
 
 const key = generateKey();
+let firstDevice = null;
 async function makeDevice(name) {
-    const { device, token } = await new Api({ serverUrl }).pair({ secret: pairSecret, name });
-    const creds = { serverUrl, pairSecret, key, deviceId: device.id, deviceName: name, token };
+    const api = new Api({ serverUrl });
+    const join = firstDevice ? await firstDevice.api.createInvite() : { secret: pairSecret };
+    const { device, token } = await api.pair({ ...join, name });
+    const creds = { serverUrl, key, deviceId: device.id, deviceName: name, token };
     const incoming = [];
     const store = new ClipStore({ creds, cacheDir: `${tmpDir}/${name}`, onIncoming: (i) => incoming.push(i) });
     store.start();
+    firstDevice ??= store;
     await waitFor(`${name} live`, () => store.status === 'live');
     return { store, incoming };
+}
+
+async function makeDeviceFrom(store, name) {
+    firstDevice = store;
+    return makeDevice(name);
 }
 
 const result = {};
@@ -92,8 +103,82 @@ try {
     check(again.list().some((i) => i.text === 'copied while offline'), 'history restored from encrypted cache');
     again.stop();
 
-    result.ok = true;
+    // ---- key change by B, with a lost answer, a late copy and a queued copy
+    const C = await makeDeviceFrom(B.store, 'machine-c');
+    B.store.addImage({ bytes, mime: 'image/png', width: 10, height: 5, thumb });
+    await waitFor('image confirmed', () => B.store.list()[0].pending === false);
+    const imageId = B.store.list()[0].id;
+    const foreign = await C.store.api.createItem({ kind: 'text', enc: crypto.sealJson(generateKey(), { text: 'other key' }) });
+    const newKey = generateKey();
+    const newToken = crypto.generateToken();
+    const remote = B.store.api.rekeyRemote();
+    let prepared = 0, commits = 0;
+    const lossy = { ...remote, commit: async (t) => {
+        if (commits++ === 0) { // a copy arrives while we work
+            C.store.addText('copied during the change');
+            await waitFor('late copy confirmed', () => C.store.list()[0].pending === false);
+        }
+        const r = await remote.commit(t);
+        if (r.done) throw new Error('connection lost');
+        return r;
+    } };
+    await changeKey({ remote: lossy, crypto, oldKey: key, newKey, newToken, prepare: () => { prepared++; } });
+    check(prepared === 1 && commits === 2, `prepared once, committed twice (${prepared}, ${commits})`);
+    await waitFor('B and C signed out', () => B.store.status === 'unauthorized' && C.store.status === 'unauthorized');
+
+    // copied on B before it noticed: sealed with the old key, still queued
+    B.store.addText('copied just after the change');
     B.store.stop();
+    C.store.stop();
+    const B2 = new ClipStore({ creds: { ...B.store.creds, key: newKey, token: newToken }, oldKey: key, cacheDir: `${tmpDir}/machine-b` });
+    B2.start();
+    await waitFor('B back with the new key', () => B2.status === 'live' && B2.list().every((i) => !i.pending));
+    const texts = B2.list().map((i) => i.text);
+    for (const t of ['copied during the change', 'copied just after the change', 'copied while offline'])
+        check(texts.includes(t), `"${t}" readable with the new key`);
+    check(B2.undecryptable === 1 && !B2.items.has(foreign.item.id), 'an item from another key is left alone');
+    const again2 = await B2.imageBytes(imageId);
+    check(again2.length === bytes.length && again2.every((v, i) => v === bytes[i]), 'image readable with the new key');
+    for (const r of (await B2.api.listItems(500)).items) {
+        let old = true;
+        try { crypto.openJson(key, r.enc); } catch { old = false; }
+        check(!old, 'nothing on the server opens with the old key');
+    }
+    let oldBlob = true;
+    try { crypto.open(key, await B2.api.itemBlob(imageId)); } catch { oldBlob = false; }
+    check(!oldBlob, 'image bytes do not open with the old key');
+
+    // without the old key (after a restart) an unreadable queued copy is dropped, not uploaded
+    B2.stop();
+    GLib.file_set_contents(`${tmpDir}/machine-b/queue.json`, JSON.stringify({ serverUrl, queue: [
+        { op: 'create', tmpId: 'local-x', payload: { kind: 'text', enc: crypto.sealJson(key, { text: 'lost' }) } },
+        { op: 'pin', id: 'local-x', pinned: true }] }));
+    const B3 = new ClipStore({ creds: B2.creds, cacheDir: `${tmpDir}/machine-b` });
+    B3.start();
+    await waitFor('B3 live', () => B3.status === 'live');
+    check(B3._queue.length === 0 && B3.undecryptable === 1, 'unreadable queued copy dropped');
+    B3.stop();
+
+    // a failed commit that really failed is reported, and the old key keeps working
+    const D = new Api({ serverUrl, token: newToken });
+    let failed = null;
+    await changeKey({ remote: { ...D.rekeyRemote(), commit: async () => { throw new Error('refused'); } }, crypto,
+        oldKey: newKey, newKey: generateKey(), newToken: crypto.generateToken(), prepare() {} }).catch((e) => { failed = e.message; });
+    check(failed === 'refused', 'failure reported');
+    check((await D.me()).device.name === 'machine-b', 'still signed in');
+
+    // credentials: old pairing secret is wiped, pending change survives a reload
+    GLib.setenv('CLIPCLOUD_CONFIG_DIR', `${tmpDir}/cfg`, true);
+    const cr = await import(`file://${extDir}/lib/credentials.js`);
+    const file = () => new TextDecoder().decode(GLib.file_get_contents(cr.credentialsPath())[1]);
+    cr.saveCredentials({ ...B2.creds, pairSecret: 'SECRET-LEFTOVER', pending: { key, token: 'T' } });
+    const loaded = cr.loadCredentials();
+    check(!file().includes('SECRET-LEFTOVER') && !('pairSecret' in loaded), 'stored pairing secret wiped');
+    check(loaded.pending.token === 'T' && loaded.pending.key.every((v, i) => v === key[i]), 'pending change kept');
+    const promoted = cr.promotePending(loaded);
+    check(promoted.token === 'T' && !('pending' in promoted) && !file().includes('pending'), 'pending change promoted');
+
+    result.ok = true;
 } catch (e) {
     result.ok = false;
     result.error = `${e.message}\n${e.stack}`;

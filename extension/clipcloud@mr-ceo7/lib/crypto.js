@@ -5,7 +5,7 @@
 //   enc    = base64(sealed)
 // Text items:  enc = seal(utf8(JSON {text}))
 // Image items: enc = seal(utf8(JSON {mime, w, h, thumb})) and blob = seal(image bytes)
-// Setup code:  "cc1." + base64url(JSON {u: serverUrl, s: pairSecret, k: base64url(key)})
+// Setup code:  "cc2." + base64url(JSON {u: serverUrl, i: invite, k: base64url(key)})
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import nacl from './nacl.js';
@@ -74,16 +74,20 @@ export function open(key, sealed) {
     return plain;
 }
 
+export const generateToken = () => toBase64Url(nacl.randomBytes(32));
+
 export const sealJson = (key, obj) => toBase64(seal(key, encoder.encode(JSON.stringify(obj))));
 export const openJson = (key, b64) => JSON.parse(decoder.decode(open(key, fromBase64(b64))));
 
-export function makeSetupCode({ serverUrl, pairSecret, key }) {
-    const json = JSON.stringify({ u: serverUrl, s: pairSecret, k: toBase64Url(key) });
-    return `cc1.${toBase64Url(encoder.encode(json))}`;
+export function makeSetupCode({ serverUrl, invite, key }) {
+    const json = JSON.stringify({ u: serverUrl, i: invite, k: toBase64Url(key) });
+    return `cc2.${toBase64Url(encoder.encode(json))}`;
 }
 
 export function parseSetupCode(code) {
-    const m = /^cc1\.([A-Za-z0-9_-]+)$/.exec(code.trim());
+    const text = code.trim();
+    if (text.startsWith('cc1.')) throw new Error('this setup code is from an older version. Make a new one');
+    const m = /^cc2\.([A-Za-z0-9_-]+)$/.exec(text);
     if (!m) throw new Error('not a ClipCloud setup code');
     let obj;
     try {
@@ -92,7 +96,7 @@ export function parseSetupCode(code) {
         throw new Error('setup code is damaged');
     }
     const key = fromBase64Url(obj.k ?? '');
-    if (typeof obj.u !== 'string' || typeof obj.s !== 'string' || key.length !== nacl.secretbox.keyLength)
+    if (typeof obj.u !== 'string' || typeof obj.i !== 'string' || key.length !== nacl.secretbox.keyLength)
         throw new Error('setup code is incomplete');
-    return { serverUrl: obj.u, pairSecret: obj.s, key };
+    return { serverUrl: obj.u, invite: obj.i, key };
 }

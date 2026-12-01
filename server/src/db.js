@@ -36,6 +36,21 @@ export function openDb(dataDir) {
             pinned      INTEGER NOT NULL DEFAULT 0,
             created_at  INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS invites (
+            hash        TEXT PRIMARY KEY,
+            device_id   TEXT NOT NULL,
+            expires_at  INTEGER NOT NULL
+        );
+        -- Re-encrypted copies waiting for a key change to be committed.
+        -- enc IS NULL: keep the item as it is.
+        CREATE TABLE IF NOT EXISTS rekey (
+            device_id   TEXT NOT NULL,
+            item_id     TEXT NOT NULL,
+            enc         TEXT,
+            blob        BLOB,
+            staged_at   INTEGER NOT NULL,
+            PRIMARY KEY (device_id, item_id)
+        );
         CREATE INDEX IF NOT EXISTS items_created ON items (created_at DESC);
     `);
 
@@ -48,6 +63,25 @@ export function openDb(dataDir) {
         revokeDevice: db.prepare('UPDATE devices SET revoked = 1 WHERE id = ? AND revoked = 0'),
         listDevices: db.prepare(`SELECT id, name, platform, created_at, last_seen FROM devices
                                  WHERE revoked = 0 ORDER BY created_at`),
+        insertInvite: db.prepare('INSERT INTO invites (hash, device_id, expires_at) VALUES (?, ?, ?)'),
+        takeInvite: db.prepare('DELETE FROM invites WHERE hash = ? AND expires_at > ?'),
+        expireInvites: db.prepare('DELETE FROM invites WHERE expires_at <= ?'),
+        deviceInvites: db.prepare('DELETE FROM invites WHERE device_id = ?'),
+        capInvites: db.prepare(`DELETE FROM invites WHERE device_id = ?1 AND hash NOT IN
+                                (SELECT hash FROM invites WHERE device_id = ?1 ORDER BY expires_at DESC, rowid DESC LIMIT ?2)`),
+        itemIds: db.prepare('SELECT id, blob IS NOT NULL AS has_blob FROM items ORDER BY created_at'),
+        stage: db.prepare(`INSERT INTO rekey (device_id, item_id, enc, blob, staged_at) VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT (device_id, item_id) DO UPDATE SET enc = excluded.enc,
+                           blob = excluded.blob, staged_at = excluded.staged_at`),
+        unstage: db.prepare('DELETE FROM rekey WHERE device_id = ?'),
+        expireStaged: db.prepare('DELETE FROM rekey WHERE staged_at < ?'),
+        unstagedItems: db.prepare(`SELECT id, blob IS NOT NULL AS has_blob FROM items
+                                   WHERE id NOT IN (SELECT item_id FROM rekey WHERE device_id = ?)`),
+        applyStaged: db.prepare(`UPDATE items SET enc = r.enc, blob = r.blob FROM rekey r
+                                 WHERE r.item_id = items.id AND r.device_id = ? AND r.enc IS NOT NULL`),
+        revokeOthers: db.prepare('UPDATE devices SET revoked = 1 WHERE id <> ? AND revoked = 0'),
+        setToken: db.prepare('UPDATE devices SET token_hash = ? WHERE id = ?'),
+        countDevices: db.prepare('SELECT count(*) AS n FROM devices WHERE revoked = 0'),
         insertItem: db.prepare(`INSERT INTO items (id, device_id, kind, enc, blob, size, pinned, created_at)
                                 VALUES (?, ?, ?, ?, ?, ?, 0, ?)`),
         itemById: db.prepare(`SELECT ${ITEM_COLUMNS} FROM items WHERE id = ?`),
@@ -84,6 +118,19 @@ export function openDb(dataDir) {
         lastSeen: row.last_seen,
     });
 
+    const toRef = (row) => ({ id: row.id, hasBlob: row.has_blob === 1 });
+    function transaction(fn) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            const result = fn();
+            db.exec('COMMIT');
+            return result;
+        } catch (e) {
+            db.exec('ROLLBACK');
+            throw e;
+        }
+    }
+
     return {
         close: () => db.close(),
 
@@ -94,7 +141,50 @@ export function openDb(dataDir) {
         deviceByTokenHash: (hash) => toDevice(stmt.deviceByToken.get(hash)),
         touchDevice: (id, now) => stmt.touchDevice.run(now, id),
         renameDevice: (id, name) => stmt.renameDevice.run(name, id).changes > 0,
-        revokeDevice: (id) => stmt.revokeDevice.run(id).changes > 0,
+        // A removed device must not leave a way back in.
+        revokeDevice: (id) => transaction(() => {
+            stmt.deviceInvites.run(id);
+            stmt.unstage.run(id);
+            return stmt.revokeDevice.run(id).changes > 0;
+        }),
+        countDevices: () => stmt.countDevices.get().n,
+
+        addInvite({ hash, deviceId, expiresAt, now, keep }) {
+            stmt.expireInvites.run(now);
+            stmt.insertInvite.run(hash, deviceId, expiresAt);
+            stmt.capInvites.run(deviceId, keep);
+        },
+        /** True once per invite, and only before it expires. */
+        takeInvite: (hash, now) => stmt.takeInvite.run(hash, now).changes > 0,
+
+        // ---- key change: stage every item re-encrypted, then swap them all at once
+        startRekey(deviceId) {
+            stmt.unstage.run(deviceId);
+            return stmt.itemIds.all().map(toRef);
+        },
+        stageItem({ deviceId, itemId, enc, blob, now }) {
+            stmt.stage.run(deviceId, itemId, enc, blob, now);
+        },
+        /** Returns the items still to be staged; an empty list means the change was made. */
+        commitRekey({ deviceId, tokenHash }) {
+            return transaction(() => {
+                const missing = stmt.unstagedItems.all(deviceId).map(toRef);
+                if (missing.length) return missing;
+                stmt.applyStaged.run(deviceId);
+                stmt.revokeOthers.run(deviceId);
+                stmt.setToken.run(tokenHash, deviceId);
+                db.exec('DELETE FROM rekey; DELETE FROM invites');
+                return [];
+            });
+        },
+        expire(now) {
+            stmt.expireInvites.run(now);
+            stmt.expireStaged.run(now - 3_600_000);
+        },
+        /** Forget every device and all history. */
+        reset() {
+            transaction(() => db.exec('DELETE FROM rekey; DELETE FROM invites; DELETE FROM items; DELETE FROM devices'));
+        },
         listDevices: () => stmt.listDevices.all().map(toDevice),
 
         addItem({ id, deviceId, kind, enc, blob, size, now }) {

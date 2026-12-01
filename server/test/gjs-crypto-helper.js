@@ -5,13 +5,13 @@ import { programArgs as args } from 'system';
 const [extDir, setupCode, encFromNode] = args;
 const c = await import(`file://${extDir}/lib/crypto.js`);
 
-const { serverUrl, pairSecret, key } = c.parseSetupCode(setupCode);
+const { serverUrl, invite, key } = c.parseSetupCode(setupCode);
 const fromNode = c.openJson(key, encFromNode);
 const reply = c.sealJson(key, { text: `gjs saw: ${fromNode.text}` });
 
 // Also produce a setup code from GJS so Node can check it parses there.
 const fresh = c.generateKey();
-const gjsCode = c.makeSetupCode({ serverUrl: 'https://example.test', pairSecret: 'abc', key: fresh });
+const gjsCode = c.makeSetupCode({ serverUrl: 'https://example.test', invite: 'abc', key: fresh });
 
 let wrongKeyError = null;
 try {
@@ -20,4 +20,4 @@ try {
     wrongKeyError = e.message;
 }
 
-print(JSON.stringify({ serverUrl, pairSecret, fromNode, reply, gjsCode, freshKey: c.toBase64Url(fresh), wrongKeyError }));
+print(JSON.stringify({ serverUrl, invite, fromNode, reply, gjsCode, freshKey: c.toBase64Url(fresh), wrongKeyError }));

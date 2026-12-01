@@ -23,14 +23,16 @@ export class ClipStore {
     /**
      * @param {object} o
      * @param {object} o.creds  from loadCredentials()
+     * @param {Uint8Array} [o.oldKey]  key before a key change; queued copies sealed with it are re-sealed
      * @param {number} [o.fetchLimit]  history entries fetched from the server
      * @param {Function} [o.onChange]  history changed
      * @param {Function} [o.onStatus]  (status, detail) status: connecting|live|offline|unauthorized
      * @param {Function} [o.onIncoming] (item) a new item arrived from another device
      */
-    constructor({ creds, fetchLimit = 200, cacheDir: dir = cacheDir(), onChange, onStatus, onIncoming }) {
+    constructor({ creds, oldKey = null, fetchLimit = 200, cacheDir: dir = cacheDir(), onChange, onStatus, onIncoming }) {
         this._cacheDir = dir;
         this.creds = creds;
+        this._oldKey = oldKey;
         this.deviceId = creds.deviceId;
         this.fetchLimit = fetchLimit;
         this._onChange = onChange ?? (() => {});
@@ -429,6 +431,31 @@ export class ClipStore {
         }
     }
 
+    /** Queued copies made around a key change: re-seal what we can, drop what nobody could read. */
+    _readable(queue) {
+        const dropped = new Set();
+        return queue.filter((op) => {
+            if (op.op !== 'create') return !dropped.has(op.id);
+            const { payload } = op;
+            const enc = fromBase64(payload.enc);
+            try {
+                open(this.creds.key, enc);
+                return true;
+            } catch { /* not the current key */ }
+            try {
+                if (!this._oldKey) throw new Error('its key is gone');
+                const reseal = (bytes) => toBase64(seal(this.creds.key, open(this._oldKey, bytes)));
+                payload.enc = reseal(enc);
+                if (payload.blob) payload.blob = reseal(fromBase64(payload.blob));
+                return true;
+            } catch (e) {
+                console.warn(`ClipCloud: dropping an unsent copy made before the key change: ${e.message}`);
+                dropped.add(op.tmpId);
+                return false;
+            }
+        });
+    }
+
     _loadCache() {
         try {
             const hist = JSON.parse(readCache('history.json', this._cacheDir) ?? 'null');
@@ -436,7 +463,7 @@ export class ClipStore {
                 for (const r of hist.records) this._insertRecord(r);
             const q = JSON.parse(readCache('queue.json', this._cacheDir) ?? 'null');
             if (q?.serverUrl === this.creds.serverUrl && Array.isArray(q.queue)) {
-                this._queue = q.queue;
+                this._queue = this._readable(q.queue);
                 // Show queued creates in the history right away.
                 for (const op of this._queue) {
                     if (op.op !== 'create') continue;
