@@ -117,6 +117,17 @@ input:focus, textarea:focus { border-color: var(--ink); outline: none; }
 
 /* ---- list ---- */
 .section-label { margin: 22px 0 0; padding-bottom: 6px; border-bottom: 1px solid var(--rule); color: var(--ink-2); font-weight: 700; }
+/* Tinted panel, so a row shows its group even when the heading is scrolled away. */
+.pinned-panel {
+  margin: 18px -10px 0;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--paper));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--paper));
+}
+.pinned-panel .section-label { display: flex; justify-content: space-between; margin-top: 12px; color: var(--accent); }
+.pinned-panel .section-label, .pinned-panel .clip { border-color: color-mix(in srgb, var(--accent) 25%, var(--paper)); }
+.pinned-panel .clip:last-child { border-bottom: 0; }
 .clips { list-style: none; margin: 0; padding: 0; }
 .clip { border-bottom: 1px solid var(--rule); }
 .clip-body {

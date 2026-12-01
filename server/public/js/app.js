@@ -370,6 +370,7 @@ function render() {
     $('pinned').replaceChildren(...pinned.map(clipNode));
     $('history').replaceChildren(...recent.map(clipNode));
     $('pinned-wrap').hidden = pinned.length === 0;
+    $('pinned-count').textContent = pinned.length;
     $('history-label').hidden = recent.length === 0;
     const empty = $('empty');
     empty.hidden = all.length > 0;

@@ -1,6 +1,6 @@
 // ClipCloud service worker: offline app shell + Android share target.
 // API and WebSocket traffic is never cached (it is encrypted, live data).
-const SHELL = 'clipcloud-shell-v2';
+const SHELL = 'clipcloud-shell-v3';
 const SHELL_FILES = ['/', '/css/app.css', '/js/app.js', '/js/crypto.js', '/vendor/nacl-fast.min.js',
     '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 

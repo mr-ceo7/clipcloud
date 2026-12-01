@@ -25,6 +25,7 @@ const TEXT_MIMES = ['text/plain;charset=utf-8', 'text/plain', 'UTF8_STRING', 'ST
 // Setup codes carry the sync key: never put them in the synced history.
 const SETUP_CODE_RE = /(^|#setup=)cc1\.[A-Za-z0-9_-]{40,}\s*$/;
 const THUMB_PX = 160;
+const TERMINAL_RE = /term(inal)?\b|konsole|kitty|alacritty|\bfoot\b|wezterm|ptyxis|\bkgx\b|org\.gnome\.console|tilix|terminator|ghostty|guake|blackbox/i;
 
 const STATUS_LABEL = {
     connecting: 'CONNECTING',
@@ -46,6 +47,12 @@ function relativeTime(ms) {
 function preview(text) {
     const one = text.replace(/\s+/g, ' ').trim();
     return one.length > 72 ? `${one.slice(0, 71)}…` : one;
+}
+
+/** Terminals paste with Ctrl+Shift+V; Ctrl+V means something else there. */
+function isTerminal(win) {
+    const categories = Shell.WindowTracker.get_default().get_window_app(win)?.get_app_info()?.get_categories() ?? '';
+    return categories.split(';').includes('TerminalEmulator') || TERMINAL_RE.test(win.get_wm_class() ?? '');
 }
 
 /** Decode an image at thumbnail size. Returns { width, height, thumb } or null. */
@@ -149,7 +156,7 @@ class Indicator extends PanelMenu.Button {
         this._search.clutter_text.connect('key-press-event', (_a, event) => {
             const sym = event.get_key_symbol();
             if (sym === Clutter.KEY_Down || sym === Clutter.KEY_Return || sym === Clutter.KEY_KP_Enter) {
-                const first = this._listSection._getMenuItems()[0];
+                const first = this._firstClip; // never a heading
                 if (first && sym === Clutter.KEY_Down) {
                     first.grab_key_focus();
                 } else if (first) {
@@ -237,6 +244,7 @@ class Indicator extends PanelMenu.Button {
     _render() {
         if (!this.menu.isOpen) return;
         this._listSection.removeAll();
+        this._firstClip = null;
         const store = this._ext.store;
         if (!store) {
             this._listSection.addMenuItem(this._note('This machine is not connected. Open Settings to pair it.'));
@@ -254,22 +262,42 @@ class Indicator extends PanelMenu.Button {
             remove: (i) => store.remove(i.id),
         };
         if (pinned.length) {
-            this._listSection.addMenuItem(this._heading('PINNED'));
-            for (const i of pinned) this._listSection.addMenuItem(new ClipMenuItem(i, store, handlers));
+            // Own tinted panel, so a row shows its group even when the heading is scrolled away.
+            const panel = new PopupMenu.PopupMenuSection();
+            panel.actor.add_style_class_name('clipcloud-pinned');
+            this._listSection.addMenuItem(panel);
+            panel.addMenuItem(this._heading('PINNED', pinned.length));
+            this._addClips(panel, pinned, store, handlers);
         }
-        if (pinned.length && recent.length) this._listSection.addMenuItem(this._heading('HISTORY'));
-        for (const i of recent) this._listSection.addMenuItem(new ClipMenuItem(i, store, handlers));
+        if (recent.length) {
+            this._listSection.addMenuItem(this._heading('HISTORY', recent.length));
+            this._addClips(this._listSection, recent, store, handlers);
+        }
         if (!all.length) this._listSection.addMenuItem(this._note(q ? 'No matches.' : 'Nothing copied yet.'));
         if (store.undecryptable)
             this._listSection.addMenuItem(this._note(`${store.undecryptable} item(s) use a different sync key and are hidden.`));
         this._dirty = false;
     }
 
-    _heading(text) {
-        const item = new PopupMenu.PopupBaseMenuItem({ reactive: false, can_focus: false });
+    _addClips(section, clips, store, handlers) {
+        for (const clip of clips) {
+            const row = new ClipMenuItem(clip, store, handlers);
+            section.addMenuItem(row);
+            this._firstClip ??= row;
+        }
+    }
+
+    _heading(text, count) {
+        const item = new PopupMenu.PopupBaseMenuItem({
+            reactive: false, can_focus: false, style_class: 'clipcloud-heading-row',
+        });
         const label = new St.Label({ text, style_class: 'clipcloud-heading' });
         label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
         item.add_child(label);
+        item.add_child(new St.Widget({
+            style_class: 'clipcloud-rule', x_expand: true, y_align: Clutter.ActorAlign.CENTER,
+        }));
+        item.add_child(new St.Label({ text: `${count}`, style_class: 'clipcloud-count' }));
         return item;
     }
 
@@ -320,8 +348,9 @@ export default class ClipCloudExtension extends Extension {
         if (this._selectionId) this._selection.disconnect(this._selectionId);
         this._selectionId = 0;
         this._selection = null;
-        for (const id of [this._readId, this._reloadId]) if (id) GLib.source_remove(id);
-        this._readId = this._reloadId = 0;
+        for (const id of [this._readId, this._reloadId, this._pasteId]) if (id) GLib.source_remove(id);
+        this._readId = this._reloadId = this._pasteId = 0;
+        this._keyboard = null;
         this._credMonitor?.disconnect(this._credMonitorId);
         this._credMonitor?.cancel();
         this._credMonitor = null;
@@ -413,10 +442,38 @@ export default class ClipCloudExtension extends Extension {
         }
     }
 
-    /** Picked from the menu: put it on the clipboard and move it to the top everywhere. */
+    /** Picked from the menu: paste it where the user was typing and move it to the top everywhere. */
     useItem(item) {
-        this._apply(item).then(() => this.store?.bump(item.id)).catch((e) => {
+        const target = global.display.focus_window;
+        this._indicator.menu.close(); // releases the keyboard, so the paste can reach the app
+        this._apply(item).then(() => {
+            this._schedulePaste(target, item.kind);
+            return this.store?.bump(item.id);
+        }).catch((e) => {
             Main.notifyError('ClipCloud', `Could not load that item: ${e.message}`);
         });
+    }
+
+    _schedulePaste(target, kind) {
+        if (!target || !this._indicator) return;
+        const terminal = isTerminal(target);
+        if (terminal && kind === 'image') return; // terminals cannot paste images
+        if (this._pasteId) GLib.source_remove(this._pasteId);
+        this._pasteId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+            this._pasteId = 0;
+            // Loading an image can take a moment; never paste into a window the user moved to since.
+            if (global.display.focus_window === target && Main.actionMode === Shell.ActionMode.NORMAL)
+                this._sendPaste(terminal);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _sendPaste(terminal) {
+        this._keyboard ??= Clutter.get_default_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        const keys = [Clutter.KEY_Control_L, ...(terminal ? [Clutter.KEY_Shift_L] : []), Clutter.KEY_v];
+        const time = GLib.get_monotonic_time();
+        for (const key of keys) this._keyboard.notify_keyval(time, key, Clutter.KeyState.PRESSED);
+        for (const key of keys.reverse()) this._keyboard.notify_keyval(time, key, Clutter.KeyState.RELEASED);
     }
 }

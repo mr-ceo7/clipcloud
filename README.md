@@ -126,7 +126,7 @@ watch the clipboard in the background, so new copies on the phone are sent with
 | A new copy | recorded automatically | *Send*, *Paste from clipboard*, *Add image*, or the share sheet |
 | A copy from another device | goes onto the clipboard, or only into history if *Apply incoming copies* is off | appears in the list; optional auto-copy while the app is open |
 | Copying something already in history | moves it to the top on every device | same |
-| Picking an item from history | puts it on the clipboard | copies it |
+| Picking an item from history | pastes it into the window you were using (in terminals, images are only copied) | copies it |
 | Offline | copies queue and upload on reconnect | needs a connection |
 | Private mode | nothing copied here is recorded or synced | — |
 
